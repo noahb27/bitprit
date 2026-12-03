@@ -1,5 +1,6 @@
 *
 !Dockerfile
+!requirements-archive.txt
 !quarter_hour/
 !quarter_hour/**
 quarter_hour/__pycache__/

@@ -58,6 +58,69 @@ Read the [incident recovery and backup runbook](RECOVERY.md) to preserve
 recordings off-volume. The raw database and WAL contain the evidence needed
 for reproducible training and evaluation.
 
+## Automatic raw-response archives
+
+Archiving is opt-in. When headroom reaches the existing 100 MB warning, a
+single recorder pauses collection and archives a complete SQLite snapshot as
+gzip. It reads the stored gzip back, checks both SHA-256 digests, restores the
+database, and checks SQLite integrity, foreign keys, counts and recording ranges.
+The manifest is published and read back before SQLite removes any archived rows.
+An archive failure stops the worker and preserves the raw rows. At 50 MB of
+headroom or below the existing storage guard stops the worker before rotation.
+
+Rotation only removes raw API responses older than six hours, keeping responses
+from at least one full market window before the earliest unresolved market or
+active paper position or intent. Observations, market results, decisions, fills,
+model artifacts, and paper state stay in the live database. SQLite checkpoints
+and incremental vacuum return space to the filesystem. If headroom after
+compaction is still at or below 100 MB, recording stops. Research tables will
+eventually fill the volume on their own, so this first rotation policy is not
+an indefinite retention plan. Full snapshots overlap and can consume bucket
+storage over time. Monitor snapshot size, runtime and bucket usage, and keep a
+separate verified recovery copy.
+
+Use a fresh SQLite database on a volume with sufficient space. Enabled runs
+initialize new files with incremental vacuum. A legacy database that uses a
+different vacuum mode is refused. Preserve it and verify an independent backup
+before planning a fresh database or an offline conversion on a copy. A full
+volume cannot be brought back into service simply by deploying this release.
+
+Configure one off-volume destination:
+
+| Setting | Value |
+| --- | --- |
+| `QUARTER_HOUR_ARCHIVE_DIR` | Existing directory on a separate, durable filesystem with hard-link support |
+| `QUARTER_HOUR_ARCHIVE_BUCKET` | Private S3-compatible bucket with read and conditional create permissions |
+| `QUARTER_HOUR_ARCHIVE_ENDPOINT` | HTTPS S3-compatible endpoint when using a custom provider |
+| `QUARTER_HOUR_ARCHIVE_PREFIX` | Optional bucket path, defaults to `quarter-hour` |
+| `QUARTER_HOUR_ARCHIVE_STAGING` | Existing scratch directory on a different filesystem from the database, typically `/tmp` in the container |
+
+For the bucket option, install `requirements-archive.txt` or set the Docker
+build variable `QUARTER_HOUR_INSTALL_ARCHIVE=1`. Configure the S3 region and
+credentials using the SDK's normal credential chain, including
+`AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` when needed.
+Use private service variables for credentials. The bucket must support
+`PutObject` with `If-None-Match: *` and `GetObject`. Before enabling rotation,
+confirm the provider's quota and costs, and verify that a synthetic snapshot
+can be uploaded and restored using the same credentials. Budget staging for
+the uncompressed snapshot plus the compressed file, and provision enough
+ephemeral space independently of the volume.
+
+Check logs for `storage_archive`, including its manifest name and remaining
+headroom. To restore, fetch the manifest and its named gzip object, verify the
+compressed SHA-256, and decompress to a new local file. Compare the manifest's
+`sqlite.sha256` and counts to the output of the existing standalone verifier:
+
+```sh
+python -m quarter_hour verify-backup /path/to/restored.sqlite3
+```
+
+Treat the manifest as the archive record. An interrupted upload can leave a
+gzip object without a manifest. Repeating the exact snapshot reuses existing
+matching objects, while a changed database produces a new snapshot. A restart
+after SQLite commits cleanup can finish returning already free pages to the
+filesystem.
+
 SIGTERM is translated to the worker's existing interrupt handler so shutdown
 records a stop; a forced kill still leaves an explicit unclean-restart/gap
 record next time. SQLite transactions and the volume preserve committed data
