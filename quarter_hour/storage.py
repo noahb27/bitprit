@@ -96,13 +96,17 @@ MIGRATIONS = (
 
 
 class Store:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, *, incremental_vacuum: bool = False):
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute("PRAGMA foreign_keys = ON")
+            if incremental_vacuum and self.db.execute("PRAGMA page_count").fetchone()[0] == 0:
+                self.db.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            if incremental_vacuum and self.db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                raise ValueError("automatic rotation requires a fresh or incremental-vacuum database")
             self.db.execute("PRAGMA journal_mode = WAL")
             self.db.execute("PRAGMA synchronous = FULL")
             self.migrate()

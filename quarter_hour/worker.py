@@ -6,12 +6,14 @@ from uuid import uuid4
 
 from .collector import Collector, PublicGet
 from .disk import is_storage_full, storage_full, storage_status
+from .rotation import ArchiveError
 from .storage import Store
 
 
 def run_worker(
     store: Store, *, interval: float, timeout: float, cycles: int | None,
     on_sample=None, priority=None, volume_limit_bytes: int | None = None, on_storage_warning=None,
+    rotation=None, on_archive=None,
 ) -> dict | None:
     if cycles is not None and cycles < 1:
         raise ValueError("cycles must be positive")
@@ -47,6 +49,19 @@ def run_worker(
                 if reading["state"] == "warning" and not warned and on_storage_warning:
                     on_storage_warning(reading)
                 warned = reading["state"] == "warning"
+                if warned and rotation is not None:
+                    try:
+                        archived = rotation.reclaim(store, volume_limit_bytes)
+                    except (ArchiveError, OSError, sqlite3.Error) as exc:
+                        halted = reading | {"state": "stop", "reason": "ARCHIVE_FAILED", "error": str(exc)}
+                        break
+                    reading = storage_status(store.path, volume_limit_bytes)
+                    if on_archive:
+                        on_archive(archived | {"storage": reading})
+                    if reading["state"] != "ok":
+                        halted = reading | {"state": "stop", "reason": "ARCHIVE_INSUFFICIENT_HEADROOM"}
+                        break
+                    warned = False
                 start = time.monotonic()
                 sample = collector.collect()
                 if on_sample:

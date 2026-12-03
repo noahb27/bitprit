@@ -22,6 +22,7 @@ from .registry import active_model, evaluation, load_artifact
 from .replay import replay
 from .research import advisors, grade_holdout, replay_many, train
 from .storage import Store
+from .rotation import Rotation
 from .worker import request_stop, run_worker
 
 
@@ -207,7 +208,7 @@ def _history(store, key):
         }
 
 
-def run_command(store, args, settings) -> int:
+def run_command(store, args, settings, *, rotation=None) -> int:
     worker = None if args.collect_only else PaperWorker(store, settings.policy, trial=args.trial)
     recorded = 0
 
@@ -230,6 +231,8 @@ def run_command(store, args, settings) -> int:
         on_sample=sample_update, priority=worker.priority if worker else None,
         volume_limit_bytes=args.volume_limit_bytes,
         on_storage_warning=lambda reading: print(json_text({"storage_warning": reading}), flush=True),
+        rotation=rotation,
+        on_archive=lambda report: print(json_text({"storage_archive": report}), flush=True),
     )
     if halted:
         return storage_stop(args, halted)
@@ -240,10 +243,10 @@ def run_command(store, args, settings) -> int:
     return 0
 
 
-def dispatch(store, args, settings):
+def dispatch(store, args, settings, *, rotation=None):
     command = args.command
     if command == "run":
-        return run_command(store, args, settings)
+        return run_command(store, args, settings, rotation=rotation)
     if command == "stop":
         output({"stop_requested": request_stop(store)})
     elif command == "status":
@@ -356,8 +359,11 @@ def main(argv=None):
                 return 2 if reading["reason"] == "STORAGE_CHECK_FAILED" else 0
             if reading["state"] == "stop":
                 return storage_stop(args, reading | {"shutdown_recorded": False})
-        with Store(database) as store:
-            return dispatch(store, args, settings)
+        rotation = Rotation.from_environment() if args.command == "run" else None
+        if rotation:
+            rotation.check_filesystems(Path(database).resolve())
+        with Store(database, incremental_vacuum=rotation is not None) as store:
+            return dispatch(store, args, settings, rotation=rotation)
     except (TypeError, ValueError, OSError, sqlite3.Error) as exc:
         if args.command == "run" and is_storage_full(exc):
             return storage_stop(args, storage_full(exc) | {"shutdown_recorded": False})
