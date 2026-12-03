@@ -98,10 +98,13 @@ class Rotation:
             endpoint = os.getenv("QUARTER_HOUR_ARCHIVE_ENDPOINT")
             if endpoint and not endpoint.startswith("https://"):
                 raise ArchiveError("archive bucket endpoint must use HTTPS")
+            addressing = os.getenv("QUARTER_HOUR_ARCHIVE_ADDRESSING_STYLE", "path")
+            if addressing not in ("path", "virtual"):
+                raise ArchiveError("archive bucket addressing style must be path or virtual")
             destination = S3Archive(
                 boto3.client("s3", endpoint_url=endpoint, config=Config(
                     connect_timeout=10, read_timeout=60, retries={"total_max_attempts": 2},
-                    s3={"addressing_style": "path"},
+                    s3={"addressing_style": addressing},
                 )),
                 bucket, os.getenv("QUARTER_HOUR_ARCHIVE_PREFIX", "quarter-hour").strip("/"),
             )

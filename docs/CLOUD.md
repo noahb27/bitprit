@@ -92,6 +92,7 @@ Configure one off-volume destination:
 | `QUARTER_HOUR_ARCHIVE_DIR` | Existing directory on a separate, durable filesystem with hard-link support |
 | `QUARTER_HOUR_ARCHIVE_BUCKET` | Private S3-compatible bucket with read and conditional create permissions |
 | `QUARTER_HOUR_ARCHIVE_ENDPOINT` | HTTPS S3-compatible endpoint when using a custom provider |
+| `QUARTER_HOUR_ARCHIVE_ADDRESSING_STYLE` | `virtual` for Railway Buckets, defaults to `path` for other providers |
 | `QUARTER_HOUR_ARCHIVE_PREFIX` | Optional bucket path, defaults to `quarter-hour` |
 | `QUARTER_HOUR_ARCHIVE_STAGING` | Existing scratch directory on a different filesystem from the database, typically `/tmp` in the container |
 
