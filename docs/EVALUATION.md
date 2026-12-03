@@ -9,6 +9,30 @@ Declare five ascending UTC dates before fitting. The intervals are training, cal
 
 The training sample is the first feature-ready observation within 20 seconds of minutes 2, 5, 8 and 11. Fitting and scoring weight each market equally. All features use responses already received at the signal. Models use trailing spot samples with measured continuity. The current model does not consume candles. The settlement candidates are scaled logistic regression and a depth-four tree with separate calibration on earlier days. Each resale target compares scaled ridge and a depth-four tree. Calibration uses held calibration residuals to construct the predictive intervals. Selection uses the next interval for Brier or mean absolute error of the median forecast. Baselines include the training base rate, market midpoint, unchanged executable bid, no trade and a fixed cheap-contract rule.
 
+## Spot breakout replay
+
+`replay` also reports `spot_breakout` beside `cheap_contract` and `no_trade`.
+For this exploratory rule, use the first fresh spot quote strictly above or
+below the previous 60 seconds of observed prices to consider buying Yes or No,
+respectively. The current quote is excluded from the range. Wait for coverage
+at the start of the lookback, reject gaps greater than 15 seconds, and reset
+history on a recorded collection gap. Like the cheap-contract baseline, the
+selected side's depth-weighted ask must be at most 35 cents. The shared
+execution policy enforces full-size quotes, deadlines, costs and the $5 cap.
+
+Schedule one sale 60 seconds after the simulated entry fill and apply the
+configured exit latency and fill window. An expired or cancelled sale carries
+the position to its official result. The report includes missed exits,
+resale and settlement outcomes, and any position still open at the cutoff.
+The cheap-contract baseline retains its existing profit and stop exits, so
+the comparison evaluates both entry and exit rules together. The new baseline
+is for research and does not change the live decision policy or promotion gates.
+
+Use a copy of a newer recorder archive and specify a development range with
+`--since` and `--until`. Use whole market windows, keep later days untouched,
+and check fill coverage before interpreting net P&L. Earlier recordings may
+lack the status confirmation required for costed fills.
+
 ## Gates fixed before holdout grading
 
 - Fitting settlement requires at least 24, 10 and 10 labeled markets in the training, calibration and selection periods. Each period needs at least two UTC days and both outcomes. Each side and resale horizon needs at least 20, 8 and 8 labeled markets over the same phases, at least two days in each, and 60% round-trip label coverage among executable signals.

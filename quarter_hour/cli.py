@@ -307,7 +307,8 @@ def dispatch(store, args, settings, *, rotation=None):
             last = store.last_snapshot()
             if end is None and last:
                 end = max((last.at, *(result.received for result in results.values())))
-            experiments = replay_many(read, results, policy, artifact=artifact, with_stress=args.stress, end=end)
+            experiments = replay_many(read, results, policy, artifact=artifact, with_stress=args.stress,
+                                      end=end, include_breakout=True)
             baselines = experiments["base"] if args.stress else experiments
             has_data = baselines["no_trade"]["sample_start"] is not None
             if args.trace:

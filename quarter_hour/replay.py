@@ -8,8 +8,8 @@ from math import log, sqrt
 from random import Random
 from statistics import mean
 
-from .domain import Result, Snapshot
-from .execution import Advisor, State, Trade, advance, settlement
+from .domain import Result, Side, Snapshot
+from .execution import CHEAP_ASK_CEILING, Advice, Advisor, State, Trade, advance, settlement
 from .policy import FEE_MODEL, Policy
 
 
@@ -72,6 +72,51 @@ class SpotTrail:
         return None
 
 
+class BreakoutBaseline:
+    """Strict cross of the trailing Bitcoin range using past observations."""
+
+    lookback = 60
+    horizon = 60
+    max_gap = 15
+
+    def __init__(self):
+        self.trail = SpotTrail()
+
+    def observe(self, sample, policy):
+        self.trail.update(sample, max_age=policy.max_spot_age)
+
+    def __call__(self, sample, offers, policy, at):
+        points = self.trail.points
+        if not points or points[-1][0] != sample.at:
+            return Advice(None, None, "BREAKOUT_SPOT_UNAVAILABLE")
+        edge = sample.at - self.lookback
+        earlier = list(points)[:-1]
+        anchor = next((seen for seen, _ in reversed(earlier) if seen <= edge), None)
+        if anchor is None or edge - anchor > self.max_gap:
+            return Advice(None, None, "BREAKOUT_HISTORY_INSUFFICIENT")
+        times = [seen for seen, _ in points if seen >= anchor]
+        if any(right - left > self.max_gap for left, right in zip(times, times[1:])):
+            return Advice(None, None, "BREAKOUT_HISTORY_INSUFFICIENT")
+        prior = [price for seen, price in earlier if seen >= edge]
+        if not prior:
+            return Advice(None, None, "BREAKOUT_HISTORY_INSUFFICIENT")
+        high, low = max(prior), min(prior)
+        _, price = points[-1]
+        side = Side.YES if price > high else Side.NO if price < low else None
+        if side is None:
+            return Advice(None, None, "NO_SPOT_BREAKOUT")
+
+        detail = {"spot": price, "prior_spot_high": high, "prior_spot_low": low}
+        offer = offers[side]
+        if offer.buy is None:
+            reason = "BREAKOUT_ENTRY_BLOCKED|" + "|".join(offer.failures)
+            return Advice(None, None, reason, detail | {"breakout_side": side})
+        detail |= {"ask_per_contract": offer.buy.average, "breakout_ask_ceiling": CHEAP_ASK_CEILING}
+        if offer.buy.average > CHEAP_ASK_CEILING:
+            return Advice(None, None, "BREAKOUT_PRICE_LIMIT", detail)
+        return Advice(side, self.horizon, "SPOT_BREAKOUT", detail)
+
+
 @dataclass
 class Replay:
     trades: list[Trade]
@@ -84,6 +129,7 @@ def replay(
     snapshots, results: dict[str, Result], policy: Policy, advisor: Advisor,
     *, keep_decisions: bool = False, end_at: float | None = None,
 ) -> Replay:
+    breakout = advisor if isinstance(advisor, BreakoutBaseline) else None
     state = State()
     stats = Counter()
     waits = Counter()
@@ -95,13 +141,17 @@ def replay(
     for sample in snapshots:
         if last_at is not None and sample.at <= last_at:
             raise ValueError("replay observations must be strictly chronological")
+        if breakout and last_at is not None and sample.at - last_at > breakout.max_gap:
+            sample = replace(sample, gap=True)
         first_at = sample.at if first_at is None else first_at
         last_at = sample.at
         days.add(utc_day(sample.at))
         if sample.ticker:
             markets.add(sample.ticker)
         trail.update(sample, max_age=policy.max_spot_age)
-        step = advance(state, sample, results, policy, advisor)
+        if breakout:
+            breakout.observe(sample, policy)
+        step = advance(state, sample, results, policy, advisor, fixed_exit=breakout is not None)
         state = step.state
         action, status = step.decision.action, step.decision.status
         stats["observations"] += 1
@@ -113,6 +163,8 @@ def replay(
         if status == "FILLED":
             if action.startswith("BUY"):
                 stats["entry_fills"] += 1
+                if breakout and state.intent:
+                    stats["exit_intents"] += 1
                 volatility[sample.id] = trail.volatility(sample.at)
             else:
                 stats["sale_fills"] += 1
@@ -130,12 +182,26 @@ def replay(
         if terminal:
             trades.append(terminal)
             state = replace(state, position=None, intent=None)
+        elif breakout and state.intent and end_at > state.intent.deadline:
+            state = replace(state, intent=None)
     report = trade_report(trades, days, volatility)
     open_seconds = 0
     if state.position and last_at is not None:
         open_seconds = max(0, min(last_at, state.position.order.market.closes) - state.position.entry.at)
     closed_seconds = sum(t.exposure_seconds for t in trades)
     duration = None if first_at is None else last_at - first_at
+    assumptions = {"policy": policy, "fee_model": FEE_MODEL,
+                   "fill": "First eligible recorded depth after latency. Full size only.",
+                   "exit_policies": "Observed profit and stop triggers or fixed horizon, with official settlement fallback."}
+    if breakout:
+        report["missed_exits"] = report["settlement_trades"] + int(
+            state.position is not None and state.intent is None,
+        )
+        assumptions.update({
+            "lookback_seconds": breakout.lookback, "hold_seconds": breakout.horizon,
+            "max_gap_seconds": breakout.max_gap, "ask_ceiling": CHEAP_ASK_CEILING,
+            "exit_policies": "One scheduled sale after the horizon measured from the entry fill, with official settlement fallback.",
+        })
     return Replay(trades, state, report | {
         "sample_start": first_at, "sample_end": last_at, "observed_days": len(days),
         "observed_markets": len(markets), "counts": dict(stats), "wait_reasons": dict(waits),
@@ -144,9 +210,7 @@ def replay(
         "pre_close_exit_fraction": report["resale_trades"] / len(trades) if trades else None,
         "exposure_seconds_before_close": closed_seconds + open_seconds,
         "exposure_fraction": (closed_seconds + open_seconds) / duration if duration else None,
-        "assumptions": {"policy": policy, "fee_model": FEE_MODEL,
-                        "fill": "First eligible recorded depth after latency. Full size only.",
-                        "exit_policies": "Observed profit and stop triggers or fixed horizon, with official settlement fallback."},
+        "assumptions": assumptions,
     }, decisions)
 
 
