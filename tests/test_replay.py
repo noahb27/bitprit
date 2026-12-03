@@ -5,7 +5,8 @@ from decimal import Decimal
 from quarter_hour.domain import Side
 from quarter_hour.execution import Advice, State, advance, cheap_contract, no_trade
 from quarter_hour.policy import HARD_CAP, Policy, entry_offer, exit_quote, sweep
-from quarter_hour.replay import replay, stress_cases
+from quarter_hour.replay import BreakoutBaseline, replay, stress_cases
+from quarter_hour.research import replay_many
 
 from .fixtures import result_for, snapshot
 
@@ -139,6 +140,78 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(report.trades[0].exit.at, official.received)
         self.assertFalse(report.metrics["open_position"])
         self.assertEqual(len(list(stress_cases(lambda: iter(samples), cfg))), 5)
+
+
+class BreakoutTests(unittest.TestCase):
+    def samples(self, side, *, pricey=False, gap=False):
+        rows = []
+        offsets = list(range(10, 146, 5)) + [137]
+        for at in sorted(offsets):
+            price = Decimal(100001 if at < 70 else 100004 if side is Side.YES else 99998)
+            yes, no = (".20", ".74") if side is Side.YES else (".74", ".20")
+            if pricey and at == 70:
+                yes, no = ".44", ".50"
+            elif at >= 80:
+                yes, no = (".60", ".35") if side is Side.YES else (".35", ".60")
+            row = snapshot(at, yes=yes, no=no, id=at)
+            rows.append(replace(row, spot=replace(row.spot, price=price), gap=gap and at == 130))
+        return rows
+
+    def test_both_directions_use_only_the_prior_range_and_fill_after_scheduled_latency(self):
+        for side in Side:
+            with self.subTest(side=side):
+                samples = self.samples(side)
+                result = replay(samples, {}, Policy(), BreakoutBaseline(), keep_decisions=True)
+                decisions = {row["id"]: row["decision"] for row in result.decisions}
+                self.assertTrue(all(decisions[at].action == "WAIT" for at in range(10, 70, 5)))
+                self.assertEqual(decisions[70].action, f"BUY {side.upper()}")
+                self.assertEqual(decisions[70].detail["prior_spot_high"], 100001)
+                self.assertEqual(decisions[70].detail["prior_spot_low"], 100001)
+                self.assertEqual(decisions[80].reason, "WAIT_FIXED_HORIZON")
+                self.assertEqual(len(result.trades), 1)
+                fill = result.trades[0]
+                self.assertEqual(fill.position.entry.sample_id, 75)
+                self.assertEqual(fill.exit.sample_id, 137)
+                self.assertEqual(fill.reason, "FIXED_HORIZON")
+                self.assertLessEqual(fill.position.entry.quote.cash, HARD_CAP)
+                self.assertEqual(result.metrics["missed_exits"], 0)
+
+    def test_skips_repriced_book_and_requires_continuous_history(self):
+        samples = self.samples(Side.YES, pricey=True)
+        decisions = replay(samples, {}, Policy(), BreakoutBaseline(), keep_decisions=True).decisions
+        self.assertEqual(decisions[12]["decision"].reason, "BREAKOUT_PRICE_LIMIT")
+        sparse = [row for row in self.samples(Side.YES) if row.id not in (45, 50, 55)]
+        decisions = replay(sparse, {}, Policy(), BreakoutBaseline(), keep_decisions=True).decisions
+        signal = next(row["decision"] for row in decisions if row["id"] == 70)
+        self.assertEqual(signal.reason, "BREAKOUT_HISTORY_INSUFFICIENT")
+
+    def test_gap_or_missing_exit_bid_misses_once_and_uses_official_settlement(self):
+        for gap in (False, True):
+            with self.subTest(gap=gap):
+                samples = self.samples(Side.YES, gap=gap)
+                if not gap:
+                    # Empty exit books up through the deadline. A later high bid
+                    # must not retroactively count as a fixed-horizon sale.
+                    samples = [
+                        replace(row, book=replace(row.book, yes=())) if 136 <= row.id <= 144 else row
+                        for row in samples
+                    ]
+                official = result_for(samples[0], Side.NO)
+                result = replay(samples, {official.ticker: official}, Policy(), BreakoutBaseline(),
+                                end_at=official.received)
+                self.assertEqual(result.metrics["missed_exits"], 1)
+                self.assertEqual(result.metrics["counts"]["exit_intents"], 1)
+                self.assertEqual(result.metrics["resale_trades"], 0)
+                self.assertEqual(result.metrics["settlement_trades"], 1)
+                self.assertLess(result.trades[0].pnl, 0)
+
+    def test_replay_reports_breakout_alongside_existing_baselines(self):
+        samples = self.samples(Side.YES)
+        runs = replay_many(lambda: iter(samples), {}, Policy(), with_stress=True, include_breakout=True)
+        for run in (runs["base"], *runs["stress"].values()):
+            self.assertEqual(set(run), {"no_trade", "cheap_contract", "spot_breakout"})
+        self.assertEqual(runs["base"]["spot_breakout"]["resale_trades"], 1)
+        self.assertEqual(runs["base"]["no_trade"]["closed_trades"], 0)
 
 
 if __name__ == "__main__":

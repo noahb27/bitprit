@@ -12,7 +12,7 @@ from .fit import PHASES, binary_metrics, regression_metrics, train_models, uncha
 from .forecast import STRATEGIES, choose, forecast, resale_distribution, settlement_probability
 from .policy import Policy
 from .registry import check_unused_holdout, evaluation, load_artifact, save_artifact
-from .replay import replay, stress_cases
+from .replay import BreakoutBaseline, replay, stress_cases
 
 HOLDOUT_SETTLEMENT_MARKETS = 16
 HOLDOUT_RESALE_MARKETS = 12
@@ -54,11 +54,15 @@ def advisors(features, artifact, *, stress=False) -> dict:
     return result
 
 
-def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=None) -> dict:
+def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=None,
+                include_breakout=False) -> dict:
     def run(source, settings, stress):
         current_features = {}
         metrics = {}
-        for name, advisor in advisors(current_features, artifact, stress=stress).items():
+        strategies = advisors(current_features, artifact, stress=stress)
+        if include_breakout:
+            strategies["spot_breakout"] = BreakoutBaseline()
+        for name, advisor in strategies.items():
             if name in STRATEGIES:
                 cursor = FeatureCursor()
 

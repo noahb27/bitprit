@@ -7,6 +7,8 @@ from typing import Callable
 from .domain import Market, Result, Side, Snapshot, number
 from .policy import Offer, Policy, Quote, entry_offer, exit_quote, quote_conditions
 
+CHEAP_ASK_CEILING = Decimal("0.35")
+
 
 @dataclass(frozen=True)
 class Identity:
@@ -182,13 +184,19 @@ def settlement(position: Position, result: Result | None, at: float) -> Trade | 
     return Trade(position, fill, "settlement", "CARRIED_TO_OFFICIAL_SETTLEMENT", close)
 
 
-def _pending(state, sample, policy, at):
+def _pending(state, sample, policy, at, *, fixed_exit=False):
     order = state.intent
     action = f"BUY {order.side.upper()}" if order.buy else "SELL"
     fill, status, detail = attempt_fill(order, sample, policy, at=at)
     if fill:
         if order.buy:
-            opened = State(position=Position(order, fill), last_entry_ticker=order.market.ticker)
+            sale = None
+            if fixed_exit and order.horizon is not None:
+                sale = Intent.create(order.market, order.side, False, order.quantity,
+                                     fill.at + order.horizon, "FIXED_HORIZON", order.horizon,
+                                     order.policy, fill.sample_id)
+                detail = detail | {"scheduled_exit_at": sale.at, "exit_ready_at": sale.ready}
+            opened = State(intent=sale, position=Position(order, fill), last_entry_ticker=order.market.ticker)
             return Step(opened, Decision(action, "FILLED", order.reason, detail), fill)
         trade = Trade(state.position, fill, "resale", order.reason)
         closed = replace(state, intent=None, position=None)
@@ -200,7 +208,7 @@ def _pending(state, sample, policy, at):
                                      status, detail))
 
 
-def _manage(state, sample, results, policy, at):
+def _manage(state, sample, results, policy, at, *, fixed_exit=False):
     position = state.position
     order = position.order
     market, original, entry = order.market, order.policy, position.entry
@@ -214,8 +222,16 @@ def _manage(state, sample, results, policy, at):
             "HOLD", "AWAITING_SETTLEMENT", "EXIT_WINDOW_ENDED_AWAIT_OFFICIAL_RESULT",
             {"ticker": market.ticker, "closes_at": market.closes, "remaining_seconds": market.closes - at},
         ))
+    if fixed_exit and state.intent:
+        if at < state.intent.at and not sample.gap:
+            return Step(state, Decision("HOLD", "OPEN", "WAIT_FIXED_HORIZON",
+                                        {"scheduled_exit_at": state.intent.at}))
+        return _pending(state, sample, policy, at)
     if state.intent:
         return _pending(state, sample, policy, at)
+    if fixed_exit and order.horizon is not None:
+        return Step(state, Decision("HOLD", "AWAITING_SETTLEMENT", "FIXED_EXIT_MISSED",
+                                    {"ticker": market.ticker}))
     if order.horizon is None:
         return Step(state, Decision("HOLD", "OPEN", "SETTLEMENT_ONLY_POLICY", {"ticker": market.ticker}))
     if not market.matches(sample):
@@ -255,13 +271,13 @@ def _manage(state, sample, results, policy, at):
 
 def advance(
     state: State, sample: Snapshot, results: dict[str, Result], policy: Policy,
-    advisor: Advisor, *, at: float | None = None,
+    advisor: Advisor, *, at: float | None = None, fixed_exit: bool = False,
 ) -> Step:
     at = sample.at if at is None else max(sample.at, at)
     if state.position:
-        return _manage(state, sample, results, policy, at)
+        return _manage(state, sample, results, policy, at, fixed_exit=fixed_exit)
     if state.intent:
-        return _pending(state, sample, policy, at)
+        return _pending(state, sample, policy, at, fixed_exit=fixed_exit)
     offers = {side: entry_offer(sample, side, policy, at=at) for side in Side}
     detail = {
         "sides": {side: offer.details | {"policy_failures": offer.failures} for side, offer in offers.items()},
@@ -296,7 +312,7 @@ def cheap_contract(sample, offers, policy, at):
     if not choices:
         return Advice(None, 60, "NO_EXECUTABLE_ENTRY")
     price, side = min(choices)
-    info = {"ask_per_contract": price, "cheap_baseline_ceiling": Decimal("0.35")}
-    if price > info["cheap_baseline_ceiling"]:
+    info = {"ask_per_contract": price, "cheap_baseline_ceiling": CHEAP_ASK_CEILING}
+    if price > CHEAP_ASK_CEILING:
         return Advice(None, 60, "CHEAP_BASELINE_PRICE_LIMIT", info)
     return Advice(side, 60, "CHEAP_BASELINE", info)
