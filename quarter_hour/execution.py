@@ -8,6 +8,7 @@ from .domain import Market, Result, Side, Snapshot, number
 from .policy import Offer, Policy, Quote, entry_offer, exit_quote, quote_conditions
 
 CHEAP_ASK_CEILING = Decimal("0.35")
+BASELINE_HOLD_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -310,9 +311,9 @@ def no_trade(sample, offers, policy, at):
 def cheap_contract(sample, offers, policy, at):
     choices = [(offer.buy.average, side) for side, offer in offers.items() if offer.buy]
     if not choices:
-        return Advice(None, 60, "NO_EXECUTABLE_ENTRY")
+        return Advice(None, BASELINE_HOLD_SECONDS, "NO_EXECUTABLE_ENTRY")
     price, side = min(choices)
     info = {"ask_per_contract": price, "cheap_baseline_ceiling": CHEAP_ASK_CEILING}
     if price > CHEAP_ASK_CEILING:
-        return Advice(None, 60, "CHEAP_BASELINE_PRICE_LIMIT", info)
-    return Advice(side, 60, "CHEAP_BASELINE", info)
+        return Advice(None, BASELINE_HOLD_SECONDS, "CHEAP_BASELINE_PRICE_LIMIT", info)
+    return Advice(side, BASELINE_HOLD_SECONDS, "CHEAP_BASELINE", info)

@@ -62,6 +62,7 @@ def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=
         strategies = advisors(current_features, artifact, stress=stress)
         if include_breakout:
             strategies["spot_breakout"] = BreakoutBaseline()
+            strategies["cheap_contract_fixed_60s"] = cheap_contract
         for name, advisor in strategies.items():
             if name in STRATEGIES:
                 cursor = FeatureCursor()
@@ -75,7 +76,8 @@ def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=
                 samples = watch()
             else:
                 samples = source()
-            metrics[name] = replay(samples, results, settings, advisor, end_at=end).metrics
+            metrics[name] = replay(samples, results, settings, advisor, end_at=end,
+                                   fixed_exit=name == "cheap_contract_fixed_60s").metrics
         return metrics
 
     reports = run(read, policy, False)

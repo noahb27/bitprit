@@ -11,7 +11,8 @@ The training sample is the first feature-ready observation within 20 seconds of 
 
 ## Spot breakout replay
 
-`replay` also reports `spot_breakout` beside `cheap_contract` and `no_trade`.
+`replay` also reports `spot_breakout` and `cheap_contract_fixed_60s` beside
+`cheap_contract` and `no_trade`.
 For this exploratory rule, use the first fresh spot quote strictly above or
 below the previous 60 seconds of observed prices to consider buying Yes or No,
 respectively. The current quote is excluded from the range. Wait for coverage
@@ -24,9 +25,11 @@ Schedule one sale 60 seconds after the simulated entry fill and apply the
 configured exit latency and fill window. An expired or cancelled sale carries
 the position to its official result. The report includes missed exits,
 resale and settlement outcomes, and any position still open at the cutoff.
-The cheap-contract baseline retains its existing profit and stop exits, so
-the comparison evaluates both entry and exit rules together. The new baseline
-is for research and does not change the live decision policy or promotion gates.
+Compare `spot_breakout` with `cheap_contract_fixed_60s` to isolate the entry
+signal. Both use the same fill, gap and settlement rules and a sale scheduled
+60 seconds from the entry fill. The original `cheap_contract` retains its
+profit and stop exits for comparison with past reports. These baselines do
+not change the live decision policy or promotion gates.
 
 Use a copy of a newer recorder archive and specify a development range with
 `--since` and `--until`. Use whole market windows, keep later days untouched,
