@@ -209,9 +209,26 @@ class BreakoutTests(unittest.TestCase):
         samples = self.samples(Side.YES)
         runs = replay_many(lambda: iter(samples), {}, Policy(), with_stress=True, include_breakout=True)
         for run in (runs["base"], *runs["stress"].values()):
-            self.assertEqual(set(run), {"no_trade", "cheap_contract", "spot_breakout"})
+            self.assertEqual(set(run), {"no_trade", "cheap_contract", "spot_breakout", "cheap_contract_fixed_60s"})
         self.assertEqual(runs["base"]["spot_breakout"]["resale_trades"], 1)
         self.assertEqual(runs["base"]["no_trade"]["closed_trades"], 0)
+
+    def test_matched_entry_fills_compare_under_the_same_exit_rules(self):
+        # Keep both asks above the entry ceiling until the spot breakout.
+        samples = [
+            replace(row, book=snapshot(row.id, yes=".40", no=".56").book) if row.id < 70 else row
+            for row in self.samples(Side.YES)
+        ]
+        runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True)
+        matched = runs["cheap_contract_fixed_60s"]
+        breakout = runs["spot_breakout"]
+        self.assertEqual(matched["resale_trades"], 1)
+        self.assertEqual(matched["missed_exits"], 0)
+        for field in ("net_pnl", "exposure_seconds_before_close", "counts"):
+            self.assertEqual(matched[field], breakout[field])
+        self.assertEqual(matched["exposure_seconds_before_close"], 62)
+        self.assertLess(runs["cheap_contract"]["exposure_seconds_before_close"], 62)
+        self.assertGreater(runs["cheap_contract"]["net_pnl"], 0)
 
 
 if __name__ == "__main__":

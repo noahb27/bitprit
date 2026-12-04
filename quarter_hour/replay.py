@@ -9,8 +9,10 @@ from random import Random
 from statistics import mean
 
 from .domain import Result, Side, Snapshot
-from .execution import CHEAP_ASK_CEILING, Advice, Advisor, State, Trade, advance, settlement
+from .execution import BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, State, Trade, advance, settlement
 from .policy import FEE_MODEL, Policy
+
+MAX_FIXED_EXIT_GAP_SECONDS = 15
 
 
 def utc_day(at: float) -> str:
@@ -76,8 +78,8 @@ class BreakoutBaseline:
     """Strict cross of the trailing Bitcoin range using past observations."""
 
     lookback = 60
-    horizon = 60
-    max_gap = 15
+    horizon = BASELINE_HOLD_SECONDS
+    max_gap = MAX_FIXED_EXIT_GAP_SECONDS
 
     def __init__(self):
         self.trail = SpotTrail()
@@ -127,9 +129,10 @@ class Replay:
 
 def replay(
     snapshots, results: dict[str, Result], policy: Policy, advisor: Advisor,
-    *, keep_decisions: bool = False, end_at: float | None = None,
+    *, keep_decisions: bool = False, end_at: float | None = None, fixed_exit: bool = False,
 ) -> Replay:
     breakout = advisor if isinstance(advisor, BreakoutBaseline) else None
+    fixed_exit = fixed_exit or breakout is not None
     state = State()
     stats = Counter()
     waits = Counter()
@@ -141,7 +144,7 @@ def replay(
     for sample in snapshots:
         if last_at is not None and sample.at <= last_at:
             raise ValueError("replay observations must be strictly chronological")
-        if breakout and last_at is not None and sample.at - last_at > breakout.max_gap:
+        if fixed_exit and last_at is not None and sample.at - last_at > MAX_FIXED_EXIT_GAP_SECONDS:
             sample = replace(sample, gap=True)
         first_at = sample.at if first_at is None else first_at
         last_at = sample.at
@@ -151,7 +154,7 @@ def replay(
         trail.update(sample, max_age=policy.max_spot_age)
         if breakout:
             breakout.observe(sample, policy)
-        step = advance(state, sample, results, policy, advisor, fixed_exit=breakout is not None)
+        step = advance(state, sample, results, policy, advisor, fixed_exit=fixed_exit)
         state = step.state
         action, status = step.decision.action, step.decision.status
         stats["observations"] += 1
@@ -163,7 +166,7 @@ def replay(
         if status == "FILLED":
             if action.startswith("BUY"):
                 stats["entry_fills"] += 1
-                if breakout and state.intent:
+                if fixed_exit and state.intent:
                     stats["exit_intents"] += 1
                 volatility[sample.id] = trail.volatility(sample.at)
             else:
@@ -182,7 +185,7 @@ def replay(
         if terminal:
             trades.append(terminal)
             state = replace(state, position=None, intent=None)
-        elif breakout and state.intent and end_at > state.intent.deadline:
+        elif fixed_exit and state.intent and end_at > state.intent.deadline:
             state = replace(state, intent=None)
     report = trade_report(trades, days, volatility)
     open_seconds = 0
@@ -193,15 +196,17 @@ def replay(
     assumptions = {"policy": policy, "fee_model": FEE_MODEL,
                    "fill": "First eligible recorded depth after latency. Full size only.",
                    "exit_policies": "Observed profit and stop triggers or fixed horizon, with official settlement fallback."}
-    if breakout:
+    if fixed_exit:
         report["missed_exits"] = report["settlement_trades"] + int(
             state.position is not None and state.intent is None,
         )
         assumptions.update({
-            "lookback_seconds": breakout.lookback, "hold_seconds": breakout.horizon,
-            "max_gap_seconds": breakout.max_gap, "ask_ceiling": CHEAP_ASK_CEILING,
+            "hold_seconds": BASELINE_HOLD_SECONDS,
+            "max_gap_seconds": MAX_FIXED_EXIT_GAP_SECONDS, "ask_ceiling": CHEAP_ASK_CEILING,
             "exit_policies": "One scheduled sale after the horizon measured from the entry fill, with official settlement fallback.",
         })
+    if breakout:
+        assumptions["lookback_seconds"] = breakout.lookback
     return Replay(trades, state, report | {
         "sample_start": first_at, "sample_end": last_at, "observed_days": len(days),
         "observed_markets": len(markets), "counts": dict(stats), "wait_reasons": dict(waits),
