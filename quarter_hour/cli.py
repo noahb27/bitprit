@@ -102,6 +102,8 @@ def parse(argv):
     simulation.add_argument("--stress", action="store_true")
     simulation.add_argument("--take-profit-move", type=number, metavar="DOLLARS",
                             help="compare an early sale target with the 60-second exit on the same breakout fills")
+    simulation.add_argument("--compare-120s", action="store_true",
+                            help="compare fixed and take-profit exits at 60 and 120 seconds on eligible breakout fills")
     simulation.add_argument("--trace", type=Path, help="save cheap-contract decisions and trades to a new JSON file")
     learner = commands.add_parser("train", help="fit and freeze a challenger with declared date boundaries")
     for arg in ("training-from", "calibration-from", "selection-from", "holdout-from", "holdout-until"):
@@ -114,6 +116,8 @@ def parse(argv):
         item = commands.add_parser(name, help=help_text)
         item.add_argument("artifact")
     args = root.parse_args(argv)
+    if args.command == "replay" and args.compare_120s and args.take_profit_move is None:
+        root.error("--compare-120s requires --take-profit-move")
     if args.command == "run" and args.require_sources and args.cycles is None:
         root.error("--require-sources requires --cycles")
     if args.command == "report" and args.trial_only and not args.model:
@@ -310,7 +314,8 @@ def dispatch(store, args, settings, *, rotation=None):
             if end is None and last:
                 end = max((last.at, *(result.received for result in results.values())))
             experiments = replay_many(read, results, policy, artifact=artifact, with_stress=args.stress,
-                                      end=end, include_breakout=True, take_profit_move=args.take_profit_move)
+                                      end=end, include_breakout=True, take_profit_move=args.take_profit_move,
+                                      compare_120s=args.compare_120s)
             baselines = experiments["base"] if args.stress else experiments
             has_data = baselines["no_trade"]["sample_start"] is not None
             if args.trace:

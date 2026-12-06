@@ -78,6 +78,8 @@ To compare the 60-second breakout exit with a take-profit exit, use a working co
 
 The target in this example requires a rise of 18¢ per contract from the filled entry price and positive trade P&L after both legs' costs. The replay uses observable bids for the full position and rechecks the target after latency. When the target does not fill before the scheduled sale, the replay uses the same timed exit or official settlement as the baseline. Find results in `simulations.spot_breakout.matched_take_profit`. The report lists target fills, unresolved positions, and the change in net P&L across entries resolved under both exit rules. Both policies use the original breakout entry fills.
 
+Add `--compare-120s` to compare fixed and take-profit exits at both 60 and 120 seconds. Find the four results in `simulations.spot_breakout.matched_exit_horizons.arms`. The comparison reuses the original entry fills that had time for the 120-second sale and whose previous 120-second position had already closed. It reports both kinds of exclusion. Compare `net_pnl_resolved_in_all_arms` for the same set of entries with known outcomes.
+
 Once you have observations, set the five variables below to the real UTC dates you declared for research. Use earlier full markets for training, calibration and model selection. Keep the final period sealed until evaluation.
 
 ```powershell
