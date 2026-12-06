@@ -70,6 +70,14 @@ Install the pinned learner dependencies only when you are ready to fit models. T
 & $Py -m quarter_hour replay --stress --trace exports\replay.json
 ```
 
+To compare the 60-second breakout exit with a take-profit exit, use a working copy of the recordings.
+
+```powershell
+& $Py -m quarter_hour --db data\replay-copy.sqlite3 replay --take-profit-move 0.18
+```
+
+The target in this example requires a rise of 18¢ per contract from the filled entry price and positive trade P&L after both legs' costs. The replay uses observable bids for the full position and rechecks the target after latency. When the target does not fill before the scheduled sale, the replay uses the same timed exit or official settlement as the baseline. Find results in `simulations.spot_breakout.matched_take_profit`. The report lists target fills, unresolved positions, and the change in net P&L across entries resolved under both exit rules. Both policies use the original breakout entry fills.
+
 Once you have observations, set the five variables below to the real UTC dates you declared for research. Use earlier full markets for training, calibration and model selection. Keep the final period sealed until evaluation.
 
 ```powershell

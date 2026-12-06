@@ -55,7 +55,7 @@ def advisors(features, artifact, *, stress=False) -> dict:
 
 
 def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=None,
-                include_breakout=False) -> dict:
+                include_breakout=False, take_profit_move=None) -> dict:
     def run(source, settings, stress):
         current_features = {}
         metrics = {}
@@ -77,7 +77,8 @@ def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=
             else:
                 samples = source()
             metrics[name] = replay(samples, results, settings, advisor, end_at=end,
-                                   fixed_exit=name == "cheap_contract_fixed_60s").metrics
+                                   fixed_exit=name == "cheap_contract_fixed_60s",
+                                   take_profit_move=take_profit_move if name == "spot_breakout" else None).metrics
         return metrics
 
     reports = run(read, policy, False)
