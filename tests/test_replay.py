@@ -197,6 +197,60 @@ class BreakoutTests(unittest.TestCase):
             yield replace(row, book=snapshot(row.id, yes=yes, no=no, size=size).book,
                           gap=gap and row.id == 85)
 
+    def reversal_samples(self, side, *, bounce_at=110, early_bid=".15", scenario=None):
+        direction = 1 if side is Side.YES else -1
+        for row in self.bounce_samples(side, bounce_at=bounce_at):
+            if row.id > 75:
+                move = 20 if row.id in (85, 90) else 100
+                row = replace(row, spot=replace(row.spot, price=row.spot.price + direction * move))
+            if row.id == 90 and scenario == "duplicate":
+                row = replace(row, spot=replace(row.spot, source_at=row.spot.source_at - 5))
+            elif row.id == 90 and scenario == "stale":
+                row = replace(row, spot=replace(row.spot, source_at=row.at - 11))
+            elif row.id == 90 and scenario == "future":
+                row = replace(row, spot=replace(row.spot, received=row.at + 1))
+            if row.id == 95:
+                opposite_bid = str(1 - Decimal(early_bid) - Decimal(".02"))
+                yes, no = (early_bid, opposite_bid) if side is Side.YES else (opposite_bid, early_bid)
+                size = ".5" if scenario == "thin" else "20"
+                row = replace(row, book=snapshot(row.id, yes=yes, no=no, size=size).book)
+            yield row
+
+    def test_btc_reversal_can_reduce_a_loss_using_the_bid_after_latency(self):
+        for side in Side:
+            with self.subTest(side=side):
+                samples = list(self.reversal_samples(side, bounce_at=160, early_bid=".22"))
+                runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                   take_profit_move=Decimal(".18"), compare_btc_reversal=True)
+                report = runs["spot_breakout"]["matched_btc_reversal"]
+                self.assertEqual(report["paired_closed_trades"], 1)
+                self.assertEqual(report["btc_reversal_triggered_entries"], 1)
+                self.assertEqual(report["btc_reversal_fills"], 1)
+                self.assertEqual(report["losing_trades_improved"], 1)
+                self.assertEqual(report["paired_baseline_net_pnl"], Decimal("-.03"))
+                self.assertEqual(report["paired_reversal_net_pnl"], Decimal(".17"))
+
+    def test_btc_reversal_report_counts_a_recovery_cut_short(self):
+        samples = list(self.reversal_samples(Side.NO))
+        replayed = replay(samples, {}, Policy(), BreakoutBaseline(),
+                          take_profit_move=Decimal(".18"), compare_btc_reversal=True)
+        report = replayed.metrics["matched_btc_reversal"]
+        self.assertEqual(report["winning_trades_worsened"], 1)
+        self.assertEqual(report["baseline_target_fills_lost"], 1)
+        self.assertEqual(report["paired_net_pnl_delta"], Decimal("-.43"))
+
+    def test_btc_reversal_requires_fresh_confirmation_and_full_size_fill(self):
+        for scenario in ("duplicate", "stale", "future", "thin"):
+            with self.subTest(scenario=scenario):
+                samples = list(self.reversal_samples(Side.YES, scenario=scenario))
+                replayed = replay(samples, {}, Policy(), BreakoutBaseline(),
+                                  take_profit_move=Decimal(".18"), compare_btc_reversal=True)
+                report = replayed.metrics["matched_btc_reversal"]
+                self.assertEqual(report["btc_reversal_triggered_entries"], int(scenario == "thin"))
+                self.assertEqual(report["btc_reversal_fills"], 0)
+                self.assertEqual(report["baseline_target_fills_lost"], 0)
+                self.assertEqual(report["paired_net_pnl_delta"], 0)
+
     def test_take_profit_replays_both_sides_on_the_same_entry_fills(self):
         for side in Side:
             with self.subTest(side=side):

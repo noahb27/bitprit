@@ -80,6 +80,8 @@ The target in this example requires a rise of 18¢ per contract from the filled 
 
 Add `--compare-120s` to compare fixed and take-profit exits at both 60 and 120 seconds. Find the four results in `simulations.spot_breakout.matched_exit_horizons.arms`. The comparison reuses the original entry fills that had time for the 120-second sale and whose previous 120-second position had already closed. It reports both kinds of exclusion. Compare `net_pnl_resolved_in_all_arms` for the same set of entries with known outcomes.
 
+Add `--compare-btc-reversal` to test an early sale on a spot reversal alongside the 60-second take-profit rule. The reversal requires two fresh, distinct BTC observations at least 0.05% against the position from the best spot price recorded since entry. Sales still require executable bids after latency. Both policies use the same entry fills, take-profit move and timed fallback. Read `simulations.spot_breakout.matched_btc_reversal` for the paired net P&L difference, losing trades improved, winning trades worsened, and take-profit fills lost.
+
 Once you have observations, set the five variables below to the real UTC dates you declared for research. Use earlier full markets for training, calibration and model selection. Keep the final period sealed until evaluation.
 
 ```powershell
