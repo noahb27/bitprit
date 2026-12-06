@@ -108,6 +108,8 @@ def parse(argv):
                             help="compare the 60-second take-profit rule with and without a BTC reversal exit")
     simulation.add_argument("--compare-target-approach", action="store_true",
                             help="compare breakout entries when BTC approaches the target and the ask has not risen")
+    simulation.add_argument("--compare-typical-btc-move", action="store_true",
+                            help="compare the target-approach strategy with and without a minimum BTC move")
     simulation.add_argument("--trace", type=Path, help="save cheap-contract decisions and trades to a new JSON file")
     learner = commands.add_parser("train", help="fit and freeze a challenger with declared date boundaries")
     for arg in ("training-from", "calibration-from", "selection-from", "holdout-from", "holdout-until"):
@@ -126,6 +128,8 @@ def parse(argv):
         root.error("--compare-btc-reversal requires --take-profit-move")
     if args.command == "replay" and args.compare_target_approach and args.take_profit_move is None:
         root.error("--compare-target-approach requires --take-profit-move")
+    if args.command == "replay" and args.compare_typical_btc_move and args.take_profit_move is None:
+        root.error("--compare-typical-btc-move requires --take-profit-move")
     if args.command == "run" and args.require_sources and args.cycles is None:
         root.error("--require-sources requires --cycles")
     if args.command == "report" and args.trial_only and not args.model:
@@ -324,7 +328,8 @@ def dispatch(store, args, settings, *, rotation=None):
             experiments = replay_many(read, results, policy, artifact=artifact, with_stress=args.stress,
                                       end=end, include_breakout=True, take_profit_move=args.take_profit_move,
                                       compare_120s=args.compare_120s, compare_btc_reversal=args.compare_btc_reversal,
-                                      compare_target_approach=args.compare_target_approach)
+                                      compare_target_approach=args.compare_target_approach,
+                                      compare_typical_btc_move=args.compare_typical_btc_move)
             baselines = experiments["base"] if args.stress else experiments
             has_data = baselines["no_trade"]["sample_start"] is not None
             if args.trace:

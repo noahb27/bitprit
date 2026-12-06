@@ -56,7 +56,9 @@ def advisors(features, artifact, *, stress=False) -> dict:
 
 def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=None,
                 include_breakout=False, take_profit_move=None, compare_120s=False,
-                compare_btc_reversal=False, compare_target_approach=False) -> dict:
+                compare_btc_reversal=False, compare_target_approach=False,
+                compare_typical_btc_move=False) -> dict:
+    compare_target_approach = compare_target_approach or compare_typical_btc_move
     if compare_target_approach and take_profit_move is None:
         raise ValueError("target approach comparison requires a take-profit move")
 
@@ -68,6 +70,10 @@ def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=
             if compare_target_approach:
                 strategies["spot_breakout"] = TargetApproachBreakout()
                 strategies["spot_breakout_target_approach"] = TargetApproachBreakout(matching_only=True)
+                if compare_typical_btc_move:
+                    strategies["spot_breakout_target_approach_typical_move"] = TargetApproachBreakout(
+                        matching_only=True, require_typical_move=True,
+                    )
             else:
                 strategies["spot_breakout"] = BreakoutBaseline()
             strategies["cheap_contract_fixed_60s"] = cheap_contract
