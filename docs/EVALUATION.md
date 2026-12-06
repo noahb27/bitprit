@@ -36,6 +36,15 @@ Use a copy of a newer recorder archive and specify a development range with
 and check fill coverage before interpreting net P&L. Earlier recordings may
 lack the status confirmation required for costed fills.
 
+Read `cost_breakdown.resale` to assess the pre-close price move. Gross P&L
+is the proceeds from the recorded bid minus the entry cost at the recorded
+ask, before fees and slippage. Net P&L subtracts both costs. The
+`gross_winners_erased_by_costs` count shows how many closed trades went from
+a positive gross result to flat or negative after costs.
+`cost_breakdown.settlement` uses the official payout in place of the resale
+bid and includes only entry costs. The total combines both outcomes.
+Open positions are excluded from realized P&L and the cost breakdown.
+
 ## Gates fixed before holdout grading
 
 - Fitting settlement requires at least 24, 10 and 10 labeled markets in the training, calibration and selection periods. Each period needs at least two UTC days and both outcomes. Each side and resale horizon needs at least 20, 8 and 8 labeled markets over the same phases, at least two days in each, and 60% round-trip label coverage among executable signals.
