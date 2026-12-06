@@ -185,19 +185,24 @@ def settlement(position: Position, result: Result | None, at: float) -> Trade | 
     return Trade(position, fill, "settlement", "CARRIED_TO_OFFICIAL_SETTLEMENT", close)
 
 
+def scheduled_exit(position: Position, hold_seconds: int) -> Intent:
+    order, entry = position.order, position.entry
+    return Intent.create(order.market, order.side, False, order.quantity, entry.at + hold_seconds,
+                         "FIXED_HORIZON", hold_seconds, order.policy, entry.sample_id)
+
+
 def _pending(state, sample, policy, at, *, fixed_exit=False):
     order = state.intent
     action = f"BUY {order.side.upper()}" if order.buy else "SELL"
     fill, status, detail = attempt_fill(order, sample, policy, at=at)
     if fill:
         if order.buy:
+            position = Position(order, fill)
             sale = None
             if fixed_exit and order.horizon is not None:
-                sale = Intent.create(order.market, order.side, False, order.quantity,
-                                     fill.at + order.horizon, "FIXED_HORIZON", order.horizon,
-                                     order.policy, fill.sample_id)
+                sale = scheduled_exit(position, order.horizon)
                 detail = detail | {"scheduled_exit_at": sale.at, "exit_ready_at": sale.ready}
-            opened = State(intent=sale, position=Position(order, fill), last_entry_ticker=order.market.ticker)
+            opened = State(intent=sale, position=position, last_entry_ticker=order.market.ticker)
             return Step(opened, Decision(action, "FILLED", order.reason, detail), fill)
         trade = Trade(state.position, fill, "resale", order.reason)
         closed = replace(state, intent=None, position=None)

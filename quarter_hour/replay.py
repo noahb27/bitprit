@@ -10,11 +10,13 @@ from statistics import mean
 
 from .domain import Result, Side, Snapshot
 from .execution import (
-    BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Intent, State, Trade, advance, attempt_fill, settlement,
+    BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Intent, Position, State, Trade,
+    advance, attempt_fill, no_trade, scheduled_exit, settlement,
 )
 from .policy import FEE_MODEL, Policy, Quote, exit_quote
 
 MAX_FIXED_EXIT_GAP_SECONDS = 15
+LONGER_HOLD_SECONDS = 120
 
 
 def utc_day(at: float) -> str:
@@ -166,7 +168,7 @@ class _TakeProfitComparison:
         quote, _, _ = exit_quote(sample, order.side, order.quantity, order.policy, at=sample.at)
         if quote and self.qualifies(quote, entry.quote):
             self.intent = Intent.create(order.market, order.side, False, order.quantity, sample.at,
-                                        "TAKE_PROFIT_MOVE", order.horizon, order.policy, sample.id)
+                                        "TAKE_PROFIT_MOVE", scheduled.horizon, order.policy, sample.id)
             self.triggered_entries += int(not self.triggered)
             self.triggered = True
 
@@ -175,8 +177,11 @@ class _TakeProfitComparison:
         self.early_trade = self.intent = None
         self.triggered = False
 
+    def resolved_trades(self) -> list[Trade]:
+        return self.trades + ([self.early_trade] if self.early_trade else [])
+
     def report(self, fixed_report, entry_fills, days, volatility):
-        trades = self.trades + ([self.early_trade] if self.early_trade else [])
+        trades = self.resolved_trades()
         target_fills = sum(trade.reason == "TAKE_PROFIT_MOVE" for trade in trades)
         paired_net = sum((trade.pnl for trade in self.trades), Decimal(0))
         fixed_net = fixed_report["net_pnl"]
@@ -202,16 +207,98 @@ class _TakeProfitComparison:
         }
 
 
+@dataclass
+class _LongerHoldComparison:
+    """Extend the hold on eligible fills from the original 60-second replay."""
+
+    target: _TakeProfitComparison
+    state: State = field(default_factory=State, init=False)
+    fixed_trades: list[Trade] = field(default_factory=list, init=False)
+    entry_ids: set[int] = field(default_factory=set, init=False)
+    skipped: Counter = field(default_factory=Counter, init=False)
+
+    def enter(self, position: Position):
+        order, entry = position.order, position.entry
+        remaining = order.market.closes - entry.at
+        if remaining <= order.policy.required(LONGER_HOLD_SECONDS, after_entry=True):
+            self.skipped["insufficient_time"] += 1
+        elif self.state.position:
+            self.skipped["prior_position_open"] += 1
+        else:
+            self.state = State(position=position, intent=scheduled_exit(position, LONGER_HOLD_SECONDS))
+            self.entry_ids.add(entry.sample_id)
+
+    def observe(self, sample, results):
+        if self.state.position is None:
+            return
+        policy = self.state.position.order.policy
+        step = advance(self.state, sample, results, policy, no_trade, fixed_exit=True)
+        self.state = step.state
+        if step.trade:
+            self.fixed_trades.append(step.trade)
+            self.target.close(step.trade)
+        else:
+            self.target.observe(self.state, sample)
+
+    def finish(self, results, end_at):
+        position = self.state.position
+        if position is not None and end_at is not None:
+            terminal = settlement(position, results.get(position.order.market.ticker), end_at)
+            if terminal:
+                self.fixed_trades.append(terminal)
+                self.target.close(terminal)
+                self.state = State()
+
+    def report(self, fixed_60, target_60, days, volatility):
+        arms = {
+            "fixed_60s": fixed_60,
+            "take_profit_60s": target_60,
+            "fixed_120s": self.fixed_trades,
+            "take_profit_120s": self.target.resolved_trades(),
+        }
+        eligible = {
+            name: {trade.position.entry.sample_id: trade for trade in trades
+                   if trade.position.entry.sample_id in self.entry_ids}
+            for name, trades in arms.items()
+        }
+        resolved = self.entry_ids.intersection(*eligible.values())
+        policies = {}
+        for name, trades in eligible.items():
+            metrics = trade_report(trades.values(), days, volatility)
+            policies[name] = metrics | {
+                "target_fills": sum(trade.reason == "TAKE_PROFIT_MOVE" for trade in trades.values()),
+                "unresolved_entries": len(self.entry_ids) - len(trades),
+                "net_pnl_resolved_in_all_arms": sum((trade.pnl for key, trade in trades.items() if key in resolved),
+                                                   Decimal(0)) if resolved else None,
+            }
+        late_targets = sum(
+            trade.reason == "TAKE_PROFIT_MOVE" and trade.exit.at - trade.position.entry.at >= BASELINE_HOLD_SECONDS
+            for trade in eligible["take_profit_120s"].values()
+        )
+        return {
+            "matched_entry_fills": len(self.entry_ids),
+            "skipped_insufficient_time": self.skipped["insufficient_time"],
+            "skipped_prior_position_open": self.skipped["prior_position_open"],
+            "resolved_in_all_arms": len(resolved),
+            "target_fills_after_60s": late_targets,
+            "price_move_per_contract": self.target.move,
+            "arms": policies,
+        }
+
+
 def replay(
     snapshots, results: dict[str, Result], policy: Policy, advisor: Advisor,
     *, keep_decisions: bool = False, end_at: float | None = None, fixed_exit: bool = False,
-    take_profit_move: Decimal | None = None,
+    take_profit_move: Decimal | None = None, compare_120s: bool = False,
 ) -> Replay:
     breakout = advisor if isinstance(advisor, BreakoutBaseline) else None
     fixed_exit = fixed_exit or breakout is not None
     if take_profit_move is not None and not fixed_exit:
         raise ValueError("take-profit comparison requires a fixed-exit replay")
+    if compare_120s and take_profit_move is None:
+        raise ValueError("120-second comparison requires a take-profit move")
     comparison = _TakeProfitComparison(take_profit_move) if take_profit_move is not None else None
+    longer = _LongerHoldComparison(_TakeProfitComparison(take_profit_move)) if compare_120s else None
     state = State()
     stats = Counter()
     waits = Counter()
@@ -235,6 +322,8 @@ def replay(
             breakout.observe(sample, policy)
         step = advance(state, sample, results, policy, advisor, fixed_exit=fixed_exit)
         state = step.state
+        if longer:
+            longer.observe(sample, results)
         action, status = step.decision.action, step.decision.status
         stats["observations"] += 1
         stats["collection_gaps"] += int(sample.gap)
@@ -248,6 +337,8 @@ def replay(
                 if fixed_exit and state.intent:
                     stats["exit_intents"] += 1
                 volatility[sample.id] = trail.volatility(sample.at)
+                if longer:
+                    longer.enter(state.position)
             else:
                 stats["sale_fills"] += 1
         if action in ("WAIT", "HOLD"):
@@ -276,6 +367,9 @@ def replay(
     report = trade_report(trades, days, volatility)
     if comparison:
         report["matched_take_profit"] = comparison.report(report, stats["entry_fills"], days, volatility)
+    if longer:
+        longer.finish(results, end_at)
+        report["matched_exit_horizons"] = longer.report(trades, comparison.resolved_trades(), days, volatility)
     open_seconds = 0
     if state.position and last_at is not None:
         open_seconds = max(0, min(last_at, state.position.order.market.closes) - state.position.entry.at)

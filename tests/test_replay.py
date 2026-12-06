@@ -169,9 +169,9 @@ class ExecutionTests(unittest.TestCase):
 
 
 class BreakoutTests(unittest.TestCase):
-    def samples(self, side, *, pricey=False, gap=False):
+    def samples(self, side, *, pricey=False, gap=False, through=145):
         rows = []
-        offsets = list(range(10, 146, 5)) + [137]
+        offsets = list(range(10, through + 1, 5)) + [137]
         for at in sorted(offsets):
             price = Decimal(100001 if at < 70 else 100004 if side is Side.YES else 99998)
             yes, no = (".20", ".74") if side is Side.YES else (".74", ".20")
@@ -183,11 +183,11 @@ class BreakoutTests(unittest.TestCase):
             rows.append(replace(row, spot=replace(row.spot, price=price), gap=gap and at == 130))
         return rows
 
-    def bounce_samples(self, side, *, thin=False, gap=False, fades=False):
-        for row in self.samples(side):
+    def bounce_samples(self, side, *, thin=False, gap=False, fades=False, bounce_at=80, through=145):
+        for row in self.samples(side, through=through):
             if row.id <= 75:
                 bid, ask = ".10", ".12"
-            elif row.id == 80 or (row.id == 85 and not fades):
+            elif row.id == bounce_at or (row.id == bounce_at + 5 and not fades):
                 bid, ask = ".30", ".32"
             else:
                 bid, ask = ".15", ".17"
@@ -238,6 +238,54 @@ class BreakoutTests(unittest.TestCase):
         self.assertEqual(comparison["paired_closed_trades"], 0)
         self.assertEqual(comparison["paired_net_pnl_delta"], 0)
         self.assertGreater(comparison["net_pnl"], 0)
+
+    def test_120_second_arms_use_the_same_fill_and_can_capture_a_late_bounce(self):
+        samples = list(self.bounce_samples(Side.NO, bounce_at=160, through=205))
+        runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                          take_profit_move=Decimal(".18"), compare_120s=True)
+        breakout = runs["spot_breakout"]
+        self.assertEqual(breakout["counts"]["entry_fills"], 1)
+        self.assertEqual(breakout["matched_take_profit"]["target_fills"], 0)
+        comparison = breakout["matched_exit_horizons"]
+        self.assertEqual(comparison["matched_entry_fills"], 1)
+        self.assertEqual(comparison["resolved_in_all_arms"], 1)
+        self.assertEqual(comparison["target_fills_after_60s"], 1)
+        arms = comparison["arms"]
+        for name in ("fixed_60s", "take_profit_60s", "fixed_120s"):
+            self.assertEqual(arms[name]["net_pnl_resolved_in_all_arms"], Decimal("-.03"))
+        self.assertEqual(arms["take_profit_120s"]["net_pnl_resolved_in_all_arms"], Decimal(".40"))
+
+    def test_120_second_comparison_excludes_a_late_entry_from_all_arms(self):
+        samples = [replace(row, market=replace(row.market, closes=row.market.opens + 219))
+                   for row in self.bounce_samples(Side.YES, through=205)]
+        breakout = replay(samples, {}, Policy(), BreakoutBaseline(),
+                          take_profit_move=Decimal(".18"), compare_120s=True).metrics
+        self.assertEqual(breakout["counts"]["entry_fills"], 1)
+        comparison = breakout["matched_exit_horizons"]
+        self.assertEqual(comparison["skipped_insufficient_time"], 1)
+        self.assertEqual(comparison["matched_entry_fills"], 0)
+        self.assertEqual(comparison["resolved_in_all_arms"], 0)
+        for arm in comparison["arms"].values():
+            self.assertEqual(arm["closed_trades"], 0)
+            self.assertIsNone(arm["net_pnl_resolved_in_all_arms"])
+
+    def test_120_second_comparison_keeps_one_position_open_until_settlement(self):
+        samples = [snapshot(at, id=at, ordinal=int(at >= 85)) for at in range(10, 151, 5)]
+        result = result_for(samples[0], Side.NO)
+        args = dict(fixed_exit=True, take_profit_move=Decimal(".18"), compare_120s=True)
+        incomplete = replay(samples, {}, Policy(), cheap_contract, **args).metrics
+        graded = replay(samples, {result.ticker: result}, Policy(), cheap_contract,
+                        end_at=result.received, **args).metrics
+        self.assertEqual(graded["counts"]["entry_fills"], 2)
+        comparison = graded["matched_exit_horizons"]
+        self.assertEqual(comparison["matched_entry_fills"], 1)
+        self.assertEqual(comparison["skipped_prior_position_open"], 1)
+        self.assertEqual(comparison["resolved_in_all_arms"], 1)
+        self.assertEqual(comparison["arms"]["take_profit_120s"]["settlement_trades"], 1)
+        self.assertLess(comparison["arms"]["take_profit_120s"]["net_pnl_resolved_in_all_arms"], 0)
+        incomplete = incomplete["matched_exit_horizons"]
+        self.assertEqual(incomplete["resolved_in_all_arms"], 0)
+        self.assertEqual(incomplete["arms"]["fixed_120s"]["unresolved_entries"], 1)
 
     def test_both_directions_use_only_the_prior_range_and_fill_after_scheduled_latency(self):
         for side in Side:
