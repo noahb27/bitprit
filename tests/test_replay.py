@@ -183,6 +183,62 @@ class BreakoutTests(unittest.TestCase):
             rows.append(replace(row, spot=replace(row.spot, price=price), gap=gap and at == 130))
         return rows
 
+    def bounce_samples(self, side, *, thin=False, gap=False, fades=False):
+        for row in self.samples(side):
+            if row.id <= 75:
+                bid, ask = ".10", ".12"
+            elif row.id == 80 or (row.id == 85 and not fades):
+                bid, ask = ".30", ".32"
+            else:
+                bid, ask = ".15", ".17"
+            opposite_bid = str(1 - Decimal(ask))
+            yes, no = (bid, opposite_bid) if side == Side.YES else (opposite_bid, bid)
+            size = ".5" if thin and row.id == 85 else "20"
+            yield replace(row, book=snapshot(row.id, yes=yes, no=no, size=size).book,
+                          gap=gap and row.id == 85)
+
+    def test_take_profit_replays_both_sides_on_the_same_entry_fills(self):
+        for side in Side:
+            with self.subTest(side=side):
+                samples = list(self.bounce_samples(side))
+                run = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                  take_profit_move=Decimal(".18"))
+                fixed = run["spot_breakout"]
+                comparison = fixed["matched_take_profit"]
+                self.assertEqual(comparison["matched_entry_fills"], fixed["counts"]["entry_fills"])
+                self.assertEqual(comparison["matched_entry_fills"], 1)
+                self.assertEqual(comparison["target_fills"], 1)
+                self.assertEqual(comparison["timed_fallback_resales"], 0)
+                self.assertEqual(comparison["cost_breakdown"]["resale"]["gross_pnl"], Decimal(".54"))
+                self.assertEqual(comparison["paired_fixed_net_pnl"], fixed["net_pnl"])
+                self.assertGreater(comparison["paired_net_pnl_delta"], 0)
+                self.assertNotIn("matched_take_profit", run["cheap_contract_fixed_60s"])
+
+    def test_take_profit_requires_depth_after_latency_and_preserves_the_fallback(self):
+        for scenario in ("thin", "gap", "fades"):
+            with self.subTest(scenario=scenario):
+                samples = list(self.bounce_samples(Side.NO, **{scenario: True}))
+                result = result_for(samples[0], Side.YES)
+                fixed = replay(samples, {result.ticker: result}, Policy(), BreakoutBaseline(),
+                               end_at=result.received, take_profit_move=Decimal(".18")).metrics
+                comparison = fixed["matched_take_profit"]
+                self.assertEqual(comparison["target_triggered_entries"], 1)
+                self.assertEqual(comparison["target_fills"], 0)
+                self.assertEqual(comparison["timed_fallback_resales"], int(scenario != "gap"))
+                self.assertEqual(comparison["settlement_trades"], int(scenario == "gap"))
+                self.assertLess(comparison["net_pnl"], 0)
+                self.assertEqual(comparison["paired_net_pnl_delta"], 0)
+
+    def test_take_profit_only_compares_pnl_when_both_exits_are_resolved(self):
+        samples = [row for row in self.bounce_samples(Side.YES) if row.id <= 85]
+        fixed = replay(samples, {}, Policy(), BreakoutBaseline(), take_profit_move=Decimal(".18")).metrics
+        comparison = fixed["matched_take_profit"]
+        self.assertTrue(fixed["open_position"])
+        self.assertEqual(comparison["target_fills"], 1)
+        self.assertEqual(comparison["paired_closed_trades"], 0)
+        self.assertEqual(comparison["paired_net_pnl_delta"], 0)
+        self.assertGreater(comparison["net_pnl"], 0)
+
     def test_both_directions_use_only_the_prior_range_and_fill_after_scheduled_latency(self):
         for side in Side:
             with self.subTest(side=side):

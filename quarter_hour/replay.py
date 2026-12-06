@@ -1,7 +1,7 @@
 """Replay public snapshots and summarize simulated execution."""
 
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from math import log, sqrt
@@ -9,8 +9,10 @@ from random import Random
 from statistics import mean
 
 from .domain import Result, Side, Snapshot
-from .execution import BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, State, Trade, advance, settlement
-from .policy import FEE_MODEL, Policy
+from .execution import (
+    BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Intent, State, Trade, advance, attempt_fill, settlement,
+)
+from .policy import FEE_MODEL, Policy, Quote, exit_quote
 
 MAX_FIXED_EXIT_GAP_SECONDS = 15
 
@@ -127,12 +129,89 @@ class Replay:
     decisions: list[dict]
 
 
+@dataclass
+class _TakeProfitComparison:
+    """Use the fixed-exit replay's actual entry fills and track earlier sales."""
+
+    move: Decimal
+    trades: list[Trade] = field(default_factory=list, init=False)
+    intent: Intent | None = field(default=None, init=False)
+    early_trade: Trade | None = field(default=None, init=False)
+    triggered: bool = field(default=False, init=False)
+    triggered_entries: int = field(default=0, init=False)
+
+    def __post_init__(self):
+        if not 0 < self.move < 1:
+            raise ValueError("take-profit move must be greater than $0 and less than $1 per contract")
+
+    def qualifies(self, quote: Quote, entry: Quote) -> bool:
+        return quote.gross - entry.gross >= self.move * entry.quantity and quote.cash > entry.cash
+
+    def observe(self, state: State, sample: Snapshot):
+        position, scheduled = state.position, state.intent
+        # The fixed replay drops its scheduled order on collection gaps and
+        # closes the position when a matching settlement becomes known.
+        if self.early_trade or not position or not scheduled or not position.entry.at < sample.at < scheduled.at:
+            return
+        order, entry = position.order, position.entry
+        if not order.market.matches(sample):
+            return
+        if self.intent and sample.at > self.intent.deadline:
+            self.intent = None
+        if self.intent:
+            fill, _, _ = attempt_fill(self.intent, sample, order.policy, at=sample.at)
+            if fill and self.qualifies(fill.quote, entry.quote):
+                self.early_trade = Trade(position, fill, "resale", "TAKE_PROFIT_MOVE")
+            return
+        quote, _, _ = exit_quote(sample, order.side, order.quantity, order.policy, at=sample.at)
+        if quote and self.qualifies(quote, entry.quote):
+            self.intent = Intent.create(order.market, order.side, False, order.quantity, sample.at,
+                                        "TAKE_PROFIT_MOVE", order.horizon, order.policy, sample.id)
+            self.triggered_entries += int(not self.triggered)
+            self.triggered = True
+
+    def close(self, fixed_trade: Trade):
+        self.trades.append(self.early_trade or fixed_trade)
+        self.early_trade = self.intent = None
+        self.triggered = False
+
+    def report(self, fixed_report, entry_fills, days, volatility):
+        trades = self.trades + ([self.early_trade] if self.early_trade else [])
+        target_fills = sum(trade.reason == "TAKE_PROFIT_MOVE" for trade in trades)
+        paired_net = sum((trade.pnl for trade in self.trades), Decimal(0))
+        fixed_net = fixed_report["net_pnl"]
+        report = trade_report(trades, days, volatility)
+        return report | {
+            "matched_entry_fills": entry_fills,
+            "target_triggered_entries": self.triggered_entries,
+            "target_fills": target_fills,
+            "target_fill_fraction": target_fills / entry_fills if entry_fills else None,
+            "timed_fallback_resales": report["resale_trades"] - target_fills,
+            "unresolved_entries": entry_fills - len(trades),
+            "paired_closed_trades": len(self.trades),
+            "paired_fixed_net_pnl": fixed_net,
+            "paired_take_profit_net_pnl": paired_net,
+            "paired_net_pnl_delta": paired_net - fixed_net,
+            "assumptions": {
+                "price_move_per_contract": self.move,
+                "target": "The full-size bid must meet the price move and yield positive net P&L at signal and fill.",
+                "exit": "Attempt the target after latency before the scheduled sale. Use the same timed sale "
+                        "and official settlement fallback if the target does not fill.",
+                "matched_entries": "Reuse the fixed-exit entry fills. Earlier sales do not free capacity for extra entries.",
+            },
+        }
+
+
 def replay(
     snapshots, results: dict[str, Result], policy: Policy, advisor: Advisor,
     *, keep_decisions: bool = False, end_at: float | None = None, fixed_exit: bool = False,
+    take_profit_move: Decimal | None = None,
 ) -> Replay:
     breakout = advisor if isinstance(advisor, BreakoutBaseline) else None
     fixed_exit = fixed_exit or breakout is not None
+    if take_profit_move is not None and not fixed_exit:
+        raise ValueError("take-profit comparison requires a fixed-exit replay")
+    comparison = _TakeProfitComparison(take_profit_move) if take_profit_move is not None else None
     state = State()
     stats = Counter()
     waits = Counter()
@@ -175,6 +254,11 @@ def replay(
             waits[step.decision.reason] += 1
         if step.trade:
             trades.append(step.trade)
+        if comparison:
+            if step.trade:
+                comparison.close(step.trade)
+            else:
+                comparison.observe(state, sample)
         if keep_decisions:
             decisions.append({"id": sample.id, "at": sample.at, "ticker": sample.ticker,
                               "decision": step.decision, "fill": step.fill})
@@ -185,9 +269,13 @@ def replay(
         if terminal:
             trades.append(terminal)
             state = replace(state, position=None, intent=None)
+            if comparison:
+                comparison.close(terminal)
         elif fixed_exit and state.intent and end_at > state.intent.deadline:
             state = replace(state, intent=None)
     report = trade_report(trades, days, volatility)
+    if comparison:
+        report["matched_take_profit"] = comparison.report(report, stats["entry_fills"], days, volatility)
     open_seconds = 0
     if state.position and last_at is not None:
         open_seconds = max(0, min(last_at, state.position.order.market.closes) - state.position.entry.at)

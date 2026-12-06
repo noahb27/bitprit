@@ -14,7 +14,7 @@ from .collector import Collector, PublicGet, ticker
 from .config import Settings
 from .dataset import Periods
 from .disk import is_storage_full, storage_full, storage_status
-from .domain import Side, elapsed, epoch, json_text, seconds
+from .domain import Side, elapsed, epoch, json_text, number, seconds
 from .journal import PaperWorker, forward_report, original_forecast_report, paper_state, promote
 from .legacy import import_recorder
 from .policy import Policy, paper_quote_conditions, source_conditions
@@ -100,6 +100,8 @@ def parse(argv):
     simulation.add_argument("--until", type=timestamp)
     simulation.add_argument("--model")
     simulation.add_argument("--stress", action="store_true")
+    simulation.add_argument("--take-profit-move", type=number, metavar="DOLLARS",
+                            help="compare an early sale target with the 60-second exit on the same breakout fills")
     simulation.add_argument("--trace", type=Path, help="save cheap-contract decisions and trades to a new JSON file")
     learner = commands.add_parser("train", help="fit and freeze a challenger with declared date boundaries")
     for arg in ("training-from", "calibration-from", "selection-from", "holdout-from", "holdout-until"):
@@ -308,7 +310,7 @@ def dispatch(store, args, settings, *, rotation=None):
             if end is None and last:
                 end = max((last.at, *(result.received for result in results.values())))
             experiments = replay_many(read, results, policy, artifact=artifact, with_stress=args.stress,
-                                      end=end, include_breakout=True)
+                                      end=end, include_breakout=True, take_profit_move=args.take_profit_move)
             baselines = experiments["base"] if args.stress else experiments
             has_data = baselines["no_trade"]["sample_start"] is not None
             if args.trace:
