@@ -8,7 +8,7 @@ from math import log, sqrt
 from random import Random
 from statistics import mean
 
-from .domain import Result, Side, Snapshot
+from .domain import Result, Side, Snapshot, Spot
 from .execution import (
     BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Intent, Position, State, Trade,
     advance, attempt_fill, no_trade, scheduled_exit, settlement,
@@ -17,6 +17,8 @@ from .policy import FEE_MODEL, Policy, Quote, exit_quote
 
 MAX_FIXED_EXIT_GAP_SECONDS = 15
 LONGER_HOLD_SECONDS = 120
+BTC_REVERSAL_BPS = 5
+BTC_REVERSAL_CONFIRMATIONS = 2
 
 
 def utc_day(at: float) -> str:
@@ -44,6 +46,13 @@ def day_interval(values: list) -> list | None:
     return [quantile(means, .025), quantile(means, .975)]
 
 
+def _fresh_spot(sample: Snapshot, max_age: float) -> Spot | None:
+    spot = sample.spot
+    if spot and spot.source_at <= spot.received <= sample.at and 0 <= sample.at - spot.source_at <= max_age:
+        return spot
+    return None
+
+
 class SpotTrail:
     def __init__(self):
         self.points = deque()
@@ -55,8 +64,8 @@ class SpotTrail:
             self.last_source = None
         while self.points and self.points[0][0] < sample.at - 125:
             self.points.popleft()
-        s = sample.spot
-        if s and s.source_at <= s.received <= sample.at and 0 <= sample.at - s.source_at <= max_age:
+        s = _fresh_spot(sample, max_age)
+        if s:
             if self.last_source is None or s.source_at > self.last_source:
                 self.points.append((sample.at, float(s.price)))
                 self.last_source = s.source_at
@@ -132,15 +141,50 @@ class Replay:
 
 
 @dataclass
+class _BtcReversal:
+    best_spot: Decimal | None = None
+    last_source: float | None = None
+    confirmations: int = 0
+    triggered: bool = False
+
+    def observe(self, sample: Snapshot, side: Side, max_age: float) -> bool:
+        spot = _fresh_spot(sample, max_age)
+        if spot is None:
+            self.confirmations = 0
+            return False
+        if self.last_source is not None:
+            if spot.source_at <= self.last_source:
+                return False
+            if spot.source_at - self.last_source > MAX_FIXED_EXIT_GAP_SECONDS:
+                self.confirmations = 0
+        self.last_source = spot.source_at
+        if self.best_spot is None:
+            self.best_spot = spot.price
+        if side is Side.YES:
+            self.best_spot = max(self.best_spot, spot.price)
+            adverse_move = self.best_spot - spot.price
+        else:
+            self.best_spot = min(self.best_spot, spot.price)
+            adverse_move = spot.price - self.best_spot
+        if adverse_move * 10_000 >= self.best_spot * BTC_REVERSAL_BPS:
+            self.confirmations += 1
+        else:
+            self.confirmations = 0
+        return self.confirmations >= BTC_REVERSAL_CONFIRMATIONS
+
+
+@dataclass
 class _TakeProfitComparison:
     """Use the fixed-exit replay's actual entry fills and track earlier sales."""
 
     move: Decimal
+    reversal: _BtcReversal | None = None
     trades: list[Trade] = field(default_factory=list, init=False)
     intent: Intent | None = field(default=None, init=False)
     early_trade: Trade | None = field(default=None, init=False)
     triggered: bool = field(default=False, init=False)
     triggered_entries: int = field(default=0, init=False)
+    reversal_triggered_entries: int = field(default=0, init=False)
 
     def __post_init__(self):
         if not 0 < self.move < 1:
@@ -153,29 +197,44 @@ class _TakeProfitComparison:
         position, scheduled = state.position, state.intent
         # The fixed replay drops its scheduled order on collection gaps and
         # closes the position when a matching settlement becomes known.
-        if self.early_trade or not position or not scheduled or not position.entry.at < sample.at < scheduled.at:
+        if self.early_trade or not position or not scheduled or not position.entry.at <= sample.at < scheduled.at:
             return
         order, entry = position.order, position.entry
         if not order.market.matches(sample):
+            return
+        reversed_spot = self.reversal and self.reversal.observe(sample, order.side, order.policy.max_spot_age)
+        if sample.at == entry.at:
             return
         if self.intent and sample.at > self.intent.deadline:
             self.intent = None
         if self.intent:
             fill, _, _ = attempt_fill(self.intent, sample, order.policy, at=sample.at)
-            if fill and self.qualifies(fill.quote, entry.quote):
-                self.early_trade = Trade(position, fill, "resale", "TAKE_PROFIT_MOVE")
+            reason = self.intent.reason
+            if fill and (reason == "BTC_REVERSAL" or self.qualifies(fill.quote, entry.quote)):
+                self.early_trade = Trade(position, fill, "resale", reason)
             return
         quote, _, _ = exit_quote(sample, order.side, order.quantity, order.policy, at=sample.at)
-        if quote and self.qualifies(quote, entry.quote):
-            self.intent = Intent.create(order.market, order.side, False, order.quantity, sample.at,
-                                        "TAKE_PROFIT_MOVE", scheduled.horizon, order.policy, sample.id)
+        if quote is None:
+            return
+        if self.qualifies(quote, entry.quote):
+            reason = "TAKE_PROFIT_MOVE"
             self.triggered_entries += int(not self.triggered)
             self.triggered = True
+        elif reversed_spot:
+            reason = "BTC_REVERSAL"
+            self.reversal_triggered_entries += int(not self.reversal.triggered)
+            self.reversal.triggered = True
+        else:
+            return
+        self.intent = Intent.create(order.market, order.side, False, order.quantity, sample.at,
+                                    reason, scheduled.horizon, order.policy, sample.id)
 
     def close(self, fixed_trade: Trade):
         self.trades.append(self.early_trade or fixed_trade)
         self.early_trade = self.intent = None
         self.triggered = False
+        if self.reversal is not None:
+            self.reversal = _BtcReversal()
 
     def resolved_trades(self) -> list[Trade]:
         return self.trades + ([self.early_trade] if self.early_trade else [])
@@ -205,6 +264,38 @@ class _TakeProfitComparison:
                 "matched_entries": "Reuse the fixed-exit entry fills. Earlier sales do not free capacity for extra entries.",
             },
         }
+
+
+def _reversal_report(baseline, challenger, entry_fills, days, volatility):
+    baseline_by_entry = {trade.position.entry.sample_id: trade for trade in baseline.resolved_trades()}
+    trades = challenger.resolved_trades()
+    paired = [(baseline_by_entry[trade.position.entry.sample_id], trade)
+              for trade in trades if trade.position.entry.sample_id in baseline_by_entry]
+    baseline_net = sum((before.pnl for before, _ in paired), Decimal(0))
+    reversal_net = sum((after.pnl for _, after in paired), Decimal(0))
+    return trade_report(trades, days, volatility) | {
+        "matched_entry_fills": entry_fills,
+        "paired_closed_trades": len(paired),
+        "unresolved_entries": entry_fills - len(trades),
+        "btc_reversal_triggered_entries": challenger.reversal_triggered_entries,
+        "btc_reversal_fills": sum(trade.reason == "BTC_REVERSAL" for trade in trades),
+        "paired_baseline_net_pnl": baseline_net if paired else None,
+        "paired_reversal_net_pnl": reversal_net if paired else None,
+        "paired_net_pnl_delta": reversal_net - baseline_net if paired else None,
+        "losing_trades_improved": sum(before.pnl < 0 and after.pnl > before.pnl for before, after in paired),
+        "winning_trades_worsened": sum(before.pnl > 0 and after.pnl < before.pnl for before, after in paired),
+        "baseline_target_fills_lost": sum(
+            before.reason == "TAKE_PROFIT_MOVE" and after.reason != "TAKE_PROFIT_MOVE" for before, after in paired
+        ),
+        "assumptions": {
+            "btc_reversal_bps": BTC_REVERSAL_BPS,
+            "confirmations": BTC_REVERSAL_CONFIRMATIONS,
+            "signal": "Fresh, distinct spot quotes must confirm a move against the position from the best spot price "
+                      "observed from the entry fill onward.",
+            "fill": "An existing order keeps its fill window. A new take-profit signal takes priority over a new "
+                    "reversal signal. A reversal sale fills at the first eligible full-size bid after latency.",
+        },
+    }
 
 
 @dataclass
@@ -289,7 +380,7 @@ class _LongerHoldComparison:
 def replay(
     snapshots, results: dict[str, Result], policy: Policy, advisor: Advisor,
     *, keep_decisions: bool = False, end_at: float | None = None, fixed_exit: bool = False,
-    take_profit_move: Decimal | None = None, compare_120s: bool = False,
+    take_profit_move: Decimal | None = None, compare_120s: bool = False, compare_btc_reversal: bool = False,
 ) -> Replay:
     breakout = advisor if isinstance(advisor, BreakoutBaseline) else None
     fixed_exit = fixed_exit or breakout is not None
@@ -297,7 +388,11 @@ def replay(
         raise ValueError("take-profit comparison requires a fixed-exit replay")
     if compare_120s and take_profit_move is None:
         raise ValueError("120-second comparison requires a take-profit move")
+    if compare_btc_reversal and take_profit_move is None:
+        raise ValueError("BTC reversal comparison requires a take-profit move")
     comparison = _TakeProfitComparison(take_profit_move) if take_profit_move is not None else None
+    reversal = _TakeProfitComparison(take_profit_move, _BtcReversal()) if compare_btc_reversal else None
+    early_exit_checks = tuple(check for check in (comparison, reversal) if check is not None)
     longer = _LongerHoldComparison(_TakeProfitComparison(take_profit_move)) if compare_120s else None
     state = State()
     stats = Counter()
@@ -345,11 +440,11 @@ def replay(
             waits[step.decision.reason] += 1
         if step.trade:
             trades.append(step.trade)
-        if comparison:
+        for check in early_exit_checks:
             if step.trade:
-                comparison.close(step.trade)
+                check.close(step.trade)
             else:
-                comparison.observe(state, sample)
+                check.observe(state, sample)
         if keep_decisions:
             decisions.append({"id": sample.id, "at": sample.at, "ticker": sample.ticker,
                               "decision": step.decision, "fill": step.fill})
@@ -360,13 +455,17 @@ def replay(
         if terminal:
             trades.append(terminal)
             state = replace(state, position=None, intent=None)
-            if comparison:
-                comparison.close(terminal)
+            for check in early_exit_checks:
+                check.close(terminal)
         elif fixed_exit and state.intent and end_at > state.intent.deadline:
             state = replace(state, intent=None)
     report = trade_report(trades, days, volatility)
     if comparison:
         report["matched_take_profit"] = comparison.report(report, stats["entry_fills"], days, volatility)
+        if reversal:
+            report["matched_btc_reversal"] = _reversal_report(
+                comparison, reversal, stats["entry_fills"], days, volatility,
+            )
     if longer:
         longer.finish(results, end_at)
         report["matched_exit_horizons"] = longer.report(trades, comparison.resolved_trades(), days, volatility)
