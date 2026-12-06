@@ -227,7 +227,14 @@ def trade_report(trades, days=None, volatility=None) -> dict:
     turnover = Decimal(0)
     subsets = {kind: defaultdict(list) for kind in ("day", "side", "entry_price", "volatility")}
     daily = {day: Decimal(0) for day in (days or ())}
-    outcomes = {"resale": [], "settlement": []}
+    outcomes = {
+        kind: {
+            "trades": 0, "gross_pnl": Decimal(0), "fees": Decimal(0),
+            "slippage": Decimal(0), "net_pnl": Decimal(0), "gross_winners": 0,
+            "gross_winners_erased_by_costs": 0,
+        }
+        for kind in ("resale", "settlement")
+    }
     for trade in trades:
         entry, order = trade.position.entry, trade.position.order
         pnl = trade.pnl
@@ -243,7 +250,16 @@ def trade_report(trades, days=None, volatility=None) -> dict:
         turnover += entry.quote.gross
         if trade.outcome == "resale":
             turnover += trade.exit.quote.gross
-        outcomes[trade.outcome].append(pnl)
+        cost = outcomes[trade.outcome]
+        exit_quote = trade.exit.quote
+        gross_pnl = exit_quote.gross - entry.quote.gross
+        cost["trades"] += 1
+        cost["gross_pnl"] += gross_pnl
+        cost["fees"] += entry.quote.fee + exit_quote.fee
+        cost["slippage"] += entry.quote.slippage + exit_quote.slippage
+        cost["net_pnl"] += pnl
+        cost["gross_winners"] += int(gross_pnl > 0)
+        cost["gross_winners_erased_by_costs"] += int(gross_pnl > 0 and pnl <= 0)
         day = utc_day(entry.at)
         daily[day] = daily.get(day, Decimal(0)) + pnl
         price = entry.quote.average
@@ -257,8 +273,12 @@ def trade_report(trades, days=None, volatility=None) -> dict:
         "net_pnl": net, "average_gain": mean(wins) if wins else None, "average_loss": mean(losses) if losses else None,
         "realized_max_drawdown": drawdown, "longest_losing_streak": worst_streak, "gross_turnover": turnover,
         "top_three_share_of_gross_wins": sum(sorted(wins, reverse=True)[:3]) / sum(wins) if wins else None,
-        "resale_trades": len(outcomes["resale"]), "resale_net_pnl": sum(outcomes["resale"], Decimal(0)),
-        "settlement_trades": len(outcomes["settlement"]), "settlement_net_pnl": sum(outcomes["settlement"], Decimal(0)),
+        "resale_trades": outcomes["resale"]["trades"], "resale_net_pnl": outcomes["resale"]["net_pnl"],
+        "settlement_trades": outcomes["settlement"]["trades"],
+        "settlement_net_pnl": outcomes["settlement"]["net_pnl"],
+        "cost_breakdown": outcomes | {
+            "total": {key: sum(group[key] for group in outcomes.values()) for key in outcomes["resale"]},
+        },
         "mean_daily_pnl_interval_95": day_interval(list(daily.values())),
         "groups": {
             kind: {label: {"trades": len(pnls), "net_pnl": sum(pnls)} for label, pnls in values.items()}

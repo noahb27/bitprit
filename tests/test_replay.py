@@ -5,13 +5,39 @@ from decimal import Decimal
 from quarter_hour.domain import Side
 from quarter_hour.execution import Advice, State, advance, cheap_contract, no_trade
 from quarter_hour.policy import HARD_CAP, Policy, entry_offer, exit_quote, sweep
-from quarter_hour.replay import BreakoutBaseline, replay, stress_cases
+from quarter_hour.replay import BreakoutBaseline, replay, stress_cases, trade_report
 from quarter_hour.research import replay_many
 
 from .fixtures import result_for, snapshot
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_cost_breakdown_separates_a_resale_from_a_settlement(self):
+        samples = [snapshot(at, id=at) for at in (10, 12, 22, 32, 42, 52, 62, 72)]
+        samples.append(snapshot(74, yes=".28", no=".68", id=74))
+        resale = replay(samples, {}, Policy(), cheap_contract, fixed_exit=True).trades[0]
+        inputs = [snapshot(at, ordinal=1, id=at + 100) for at in (10, 12)]
+        result = result_for(inputs[0], Side.NO)
+        settled = replay(inputs, {result.ticker: result}, Policy(), cheap_contract,
+                         fixed_exit=True, end_at=result.received).trades[0]
+
+        report = trade_report([resale, settled])
+        by_exit = report["cost_breakdown"]
+        self.assertEqual(by_exit["resale"], {
+            "trades": 1, "gross_pnl": Decimal(".06"), "fees": Decimal(".10"),
+            "slippage": Decimal(".06"), "net_pnl": Decimal("-.10"),
+            "gross_winners": 1, "gross_winners_erased_by_costs": 1,
+        })
+        self.assertEqual(by_exit["settlement"], {
+            "trades": 1, "gross_pnl": Decimal("-.78"), "fees": Decimal(".05"),
+            "slippage": Decimal(".03"), "net_pnl": Decimal("-.86"),
+            "gross_winners": 0, "gross_winners_erased_by_costs": 0,
+        })
+        total = by_exit["total"]
+        self.assertEqual(total["trades"], 2)
+        self.assertEqual(total["net_pnl"], report["net_pnl"])
+        self.assertEqual(total["net_pnl"], total["gross_pnl"] - total["fees"] - total["slippage"])
+
     def test_decimal_price_walk_rounding_and_whole_contract_budget(self):
         sample = snapshot()
         book = replace(sample.book, no=((Decimal(".75"), Decimal("1.5")), (Decimal(".70"), Decimal(5))))
