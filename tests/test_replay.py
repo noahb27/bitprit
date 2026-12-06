@@ -197,6 +197,78 @@ class BreakoutTests(unittest.TestCase):
             yield replace(row, book=snapshot(row.id, yes=yes, no=no, size=size).book,
                           gap=gap and row.id == 85)
 
+    def target_approach_samples(self, side, *, scenario=None):
+        strike = Decimal("100010") if side is Side.YES else Decimal("99990")
+        for row in self.bounce_samples(side):
+            row = replace(row, market=replace(row.market, strike=strike))
+            if row.id == 55 and scenario == "wrong_market":
+                other = snapshot(55, ordinal=1)
+                row = replace(row, market=replace(other.market, strike=strike), book=other.book)
+            if row.id == 55 and scenario == "stale_book":
+                row = replace(row, book=replace(row.book, requested=row.at - 4))
+            if (row.id == 55 and scenario == "ask_rose") or (row.id == 60 and scenario == "later_quote"):
+                yes, no = (".10", ".89") if side is Side.YES else (".89", ".10")
+                row = replace(row, book=snapshot(row.id, yes=yes, no=no).book)
+            if row.id == 75 and scenario == "unfilled":
+                yes, no = (".10", ".80") if side is Side.YES else (".80", ".10")
+                row = replace(row, book=snapshot(row.id, yes=yes, no=no).book)
+            yield row
+
+    def test_target_approach_tags_original_orders_and_replays_both_sides(self):
+        for side in Side:
+            with self.subTest(side=side):
+                samples = list(self.target_approach_samples(side, scenario="later_quote"))
+                runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                   take_profit_move=Decimal(".18"), compare_target_approach=True)
+                breakout = runs["spot_breakout"]
+                groups = breakout["target_approach_groups"]["groups"]
+                matching = groups["matching"]
+                self.assertEqual(matching["entry_orders"], 1)
+                self.assertEqual(matching["entry_fills"], 1)
+                self.assertEqual(matching["net_pnl"], Decimal(".40"))
+                self.assertEqual(groups["nonmatching"]["entry_orders"], 0)
+                self.assertEqual(groups["unavailable"]["entry_orders"], 0)
+                filtered = runs["spot_breakout_target_approach"]["matched_take_profit"]
+                self.assertEqual(filtered["matched_entry_fills"], 1)
+                self.assertEqual(filtered["net_pnl"], matching["net_pnl"])
+
+    def test_target_approach_separates_rising_asks_and_missing_references(self):
+        for scenario in ("ask_rose", "wrong_market", "stale_book"):
+            with self.subTest(scenario=scenario):
+                samples = list(self.target_approach_samples(Side.NO, scenario=scenario))
+                runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                   take_profit_move=Decimal(".18"), compare_target_approach=True)
+                report = runs["spot_breakout"]["target_approach_groups"]
+                group = "nonmatching" if scenario == "ask_rose" else "unavailable"
+                self.assertEqual(report["groups"][group]["entry_orders"], 1)
+                self.assertEqual(report["groups"][group]["entry_fills"], 1)
+                self.assertEqual(report["groups"]["matching"]["entry_orders"], 0)
+                self.assertEqual(runs["spot_breakout_target_approach"]["counts"].get("entry_intents", 0), 0)
+
+    def test_target_approach_tags_signal_before_fill_price_is_known(self):
+        samples = list(self.target_approach_samples(Side.YES, scenario="unfilled"))
+        runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                          take_profit_move=Decimal(".18"), compare_target_approach=True)
+        group = runs["spot_breakout"]["target_approach_groups"]["groups"]["matching"]
+        self.assertEqual(group["entry_orders"], 1)
+        self.assertEqual(group["entry_fills"], 0)
+        self.assertEqual(group["entry_fill_coverage"], 0)
+        self.assertIsNone(group["net_pnl_per_closed_trade"])
+
+    def test_target_approach_filtered_replay_can_enter_later_than_the_original(self):
+        samples = list(self.target_approach_samples(Side.YES, scenario="ask_rose"))
+        samples = [replace(row, spot=replace(row.spot, price=Decimal("100008")),
+                           book=snapshot(row.id, yes=".10", no=".88").book)
+                   if row.id in (90, 95) else row for row in samples]
+        runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                          take_profit_move=Decimal(".18"), compare_target_approach=True)
+        groups = runs["spot_breakout"]["target_approach_groups"]["groups"]
+        self.assertEqual(groups["nonmatching"]["entry_fills"], 1)
+        self.assertEqual(groups["matching"]["entry_orders"], 0)
+        filtered = runs["spot_breakout_target_approach"]["matched_take_profit"]
+        self.assertEqual(filtered["matched_entry_fills"], 1)
+        self.assertEqual(filtered["unresolved_entries"], 1)
+
     def reversal_samples(self, side, *, bounce_at=110, early_bid=".15", scenario=None):
         direction = 1 if side is Side.YES else -1
         for row in self.bounce_samples(side, bounce_at=bounce_at):

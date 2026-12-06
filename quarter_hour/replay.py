@@ -10,10 +10,10 @@ from statistics import mean
 
 from .domain import Result, Side, Snapshot, Spot
 from .execution import (
-    BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Intent, Position, State, Trade,
+    BASELINE_HOLD_SECONDS, CHEAP_ASK_CEILING, Advice, Advisor, Identity, Intent, Position, State, Step, Trade,
     advance, attempt_fill, no_trade, scheduled_exit, settlement,
 )
-from .policy import FEE_MODEL, Policy, Quote, exit_quote
+from .policy import FEE_MODEL, Policy, Quote, exit_quote, quote_conditions, sweep
 
 MAX_FIXED_EXIT_GAP_SECONDS = 15
 LONGER_HOLD_SECONDS = 120
@@ -130,6 +130,98 @@ class BreakoutBaseline:
         if offer.buy.average > CHEAP_ASK_CEILING:
             return Advice(None, None, "BREAKOUT_PRICE_LIMIT", detail)
         return Advice(side, self.horizon, "SPOT_BREAKOUT", detail)
+
+
+class TargetApproachBreakout(BreakoutBaseline):
+    """Compare BTC and the executable ask at two points before a breakout order."""
+
+    reference_seconds = 15
+    reference_tolerance = 5
+
+    def __init__(self, *, matching_only=False):
+        super().__init__()
+        self.matching_only = matching_only
+        self.history = deque()
+        self.groups: dict[int, str] = {}
+        self.reasons = Counter()
+        self.fills = Counter()
+
+    def observe(self, sample, policy):
+        super().observe(sample, policy)
+        if sample.gap:
+            self.history.clear()
+        oldest = sample.at - self.reference_seconds - self.reference_tolerance
+        while self.history and self.history[0].at < oldest:
+            self.history.popleft()
+        self.history.append(sample)
+
+    def classify(self, sample: Snapshot, side: Side, buy: Quote, policy: Policy) -> tuple[str, str]:
+        market, spot = sample.market, _fresh_spot(sample, policy.max_spot_age)
+        cutoff = sample.at - self.reference_seconds
+        past = next((row for row in reversed(self.history) if row.at <= cutoff), None)
+        if (not market or market.strike is None or not past or not Identity.from_market(market).matches(past)
+                or past.market.strike != market.strike):
+            return "unavailable", "MISSING_SAME_MARKET_REFERENCE"
+        old_spot = _fresh_spot(past, policy.max_spot_age)
+        if not spot or not old_spot or spot.source_at <= old_spot.source_at:
+            return "unavailable", "MISSING_FRESH_SPOT_PAIR"
+        failures, _ = quote_conditions(past, policy, at=past.at, entry=True)
+        old_buy = sweep(past.book, past.fees, side, buy.quantity, policy, buy=True) if not failures else None
+        if old_buy is None:
+            return "unavailable", "MISSING_EXECUTABLE_REFERENCE_ASK"
+        strike = market.strike
+        approaching = (old_spot.price < spot.price < strike if side is Side.YES
+                       else strike < spot.price < old_spot.price)
+        if not approaching:
+            return "nonmatching", "BTC_NOT_APPROACHING_FROM_WRONG_SIDE"
+        if buy.gross > old_buy.gross:
+            return "nonmatching", "ASK_ROSE"
+        return "matching", "BTC_APPROACHING_ASK_FLAT_OR_DOWN"
+
+    def __call__(self, sample, offers, policy, at):
+        choice = super().__call__(sample, offers, policy, at)
+        if choice.side is None:
+            return choice
+        group, reason = self.classify(sample, choice.side, offers[choice.side].buy, policy)
+        detail = choice.detail | {"target_approach_group": group, "target_approach_reason": reason}
+        if self.matching_only and group != "matching":
+            return Advice(None, None, reason, detail)
+        return replace(choice, detail=detail)
+
+    def record(self, step: Step):
+        if not step.decision.action.startswith("BUY"):
+            return
+        if step.decision.status == "SUBMITTED":
+            group = step.decision.detail["target_approach_group"]
+            self.groups[step.state.intent.signal_id] = group
+            self.reasons[step.decision.detail["target_approach_reason"]] += 1
+        elif step.decision.status == "FILLED":
+            signal = step.state.position.order.signal_id
+            self.fills[self.groups[signal]] += 1
+
+    def group_report(self, trades, days, volatility):
+        grouped = defaultdict(list)
+        for trade in trades:
+            grouped[self.groups[trade.position.order.signal_id]].append(trade)
+        counts = Counter(self.groups.values())
+        reports = {}
+        for group in ("matching", "nonmatching", "unavailable"):
+            orders, fills = counts[group], self.fills[group]
+            closed = grouped[group]
+            report = trade_report(closed, days, volatility)
+            reports[group] = report | {
+                "entry_orders": orders,
+                "entry_fills": fills,
+                "entry_fill_coverage": fills / orders if orders else None,
+                "unresolved_entries": fills - len(closed),
+                "net_pnl_per_closed_trade": report["net_pnl"] / len(closed) if closed else None,
+            }
+        return {
+            "reference_seconds": self.reference_seconds,
+            "reference_tolerance_seconds": self.reference_tolerance,
+            "reasons": dict(self.reasons),
+            "groups": reports,
+        }
 
 
 @dataclass
@@ -394,6 +486,7 @@ def replay(
     reversal = _TakeProfitComparison(take_profit_move, _BtcReversal()) if compare_btc_reversal else None
     early_exit_checks = tuple(check for check in (comparison, reversal) if check is not None)
     longer = _LongerHoldComparison(_TakeProfitComparison(take_profit_move)) if compare_120s else None
+    entry_study = advisor if isinstance(advisor, TargetApproachBreakout) and not advisor.matching_only else None
     state = State()
     stats = Counter()
     waits = Counter()
@@ -417,6 +510,8 @@ def replay(
             breakout.observe(sample, policy)
         step = advance(state, sample, results, policy, advisor, fixed_exit=fixed_exit)
         state = step.state
+        if entry_study:
+            entry_study.record(step)
         if longer:
             longer.observe(sample, results)
         action, status = step.decision.action, step.decision.status
@@ -462,6 +557,10 @@ def replay(
     report = trade_report(trades, days, volatility)
     if comparison:
         report["matched_take_profit"] = comparison.report(report, stats["entry_fills"], days, volatility)
+        if entry_study:
+            report["target_approach_groups"] = entry_study.group_report(
+                comparison.resolved_trades(), days, volatility,
+            )
         if reversal:
             report["matched_btc_reversal"] = _reversal_report(
                 comparison, reversal, stats["entry_fills"], days, volatility,

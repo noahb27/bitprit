@@ -82,6 +82,8 @@ Add `--compare-120s` to compare fixed and take-profit exits at both 60 and 120 s
 
 Add `--compare-btc-reversal` to test an early sale on a spot reversal alongside the 60-second take-profit rule. The reversal requires two fresh, distinct BTC observations at least 0.05% against the position from the best spot price recorded since entry. Sales still require executable bids after latency. Both policies use the same entry fills, take-profit move and timed fallback. Read `simulations.spot_breakout.matched_btc_reversal` for the paired net P&L difference, losing trades improved, winning trades worsened, and take-profit fills lost.
 
+Add `--compare-target-approach` to study entry signals with the same take-profit and 60-second fallback. A match requires BTC to be on the losing side of the strike and closer to it than at the reference observation. The full-size ask must be flat or lower for the proposed order size. The reference is the last observation at or before 15 seconds earlier, with a 5-second tolerance and the same market and strike. Both observations must have fresh data. Read `simulations.spot_breakout.target_approach_groups` for submitted orders, fills and net P&L by group. `simulations.spot_breakout_target_approach.matched_take_profit` runs only matching entries from start to finish, so it can take later signals when an earlier one was skipped.
+
 Once you have observations, set the five variables below to the real UTC dates you declared for research. Use earlier full markets for training, calibration and model selection. Keep the final period sealed until evaluation.
 
 ```powershell
