@@ -1,12 +1,13 @@
 """Replay public snapshots and summarize simulated execution."""
 
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from math import log, sqrt
 from random import Random
-from statistics import mean
+from statistics import mean, median
 
 from .domain import Result, Side, Snapshot, Spot
 from .execution import (
@@ -137,10 +138,12 @@ class TargetApproachBreakout(BreakoutBaseline):
 
     reference_seconds = 15
     reference_tolerance = 5
+    typical_move_history_seconds = 300
 
-    def __init__(self, *, matching_only=False):
+    def __init__(self, *, matching_only=False, require_typical_move=False):
         super().__init__()
         self.matching_only = matching_only
+        self.require_typical_move = require_typical_move
         self.history = deque()
         self.groups: dict[int, str] = {}
         self.reasons = Counter()
@@ -151,9 +154,39 @@ class TargetApproachBreakout(BreakoutBaseline):
         if sample.gap:
             self.history.clear()
         oldest = sample.at - self.reference_seconds - self.reference_tolerance
+        if self.require_typical_move:
+            oldest -= self.typical_move_history_seconds + self.max_gap
         while self.history and self.history[0].at < oldest:
             self.history.popleft()
         self.history.append(sample)
+
+    def _typical_btc_move(self, before: float, policy: Policy) -> Decimal | None:
+        start = before - self.typical_move_history_seconds
+        points = []
+        last_source = None
+        for row in self.history:
+            if row.at >= before:
+                break
+            spot = _fresh_spot(row, policy.max_spot_age)
+            if spot is None or (last_source is not None and spot.source_at <= last_source):
+                continue
+            last_source = spot.source_at
+            if row.at <= start:
+                points.clear()
+            points.append((row.at, spot.price))
+        if not points or points[0][0] > start:
+            return None
+        times = [at for at, _ in points]
+        if any(right - left > self.max_gap for left, right in zip(times, times[1:] + [before])):
+            return None
+
+        moves = []
+        for at, price in points:
+            cutoff = at - self.reference_seconds
+            index = bisect_right(times, cutoff) - 1
+            if index >= 0 and times[index] >= max(start, cutoff - self.reference_tolerance):
+                moves.append(abs(price - points[index][1]))
+        return median(moves) if moves else None
 
     def classify(self, sample: Snapshot, side: Side, buy: Quote, policy: Policy) -> tuple[str, str]:
         market, spot = sample.market, _fresh_spot(sample, policy.max_spot_age)
@@ -176,6 +209,12 @@ class TargetApproachBreakout(BreakoutBaseline):
             return "nonmatching", "BTC_NOT_APPROACHING_FROM_WRONG_SIDE"
         if buy.gross > old_buy.gross:
             return "nonmatching", "ASK_ROSE"
+        if self.require_typical_move:
+            typical = self._typical_btc_move(past.at, policy)
+            if typical is None:
+                return "unavailable", "BTC_MOVE_HISTORY_INSUFFICIENT"
+            if abs(spot.price - old_spot.price) < typical:
+                return "nonmatching", "BTC_MOVE_BELOW_TYPICAL"
         return "matching", "BTC_APPROACHING_ASK_FLAT_OR_DOWN"
 
     def __call__(self, sample, offers, policy, at):
@@ -587,6 +626,14 @@ def replay(
         })
     if breakout:
         assumptions["lookback_seconds"] = breakout.lookback
+    if isinstance(advisor, TargetApproachBreakout) and advisor.require_typical_move:
+        assumptions["typical_btc_move"] = {
+            "history_seconds": advisor.typical_move_history_seconds,
+            "move_seconds": advisor.reference_seconds,
+            "move_tolerance_seconds": advisor.reference_tolerance,
+            "max_history_gap_seconds": advisor.max_gap,
+            "threshold": "Median absolute spot move before the entry signal's reference observation.",
+        }
     return Replay(trades, state, report | {
         "sample_start": first_at, "sample_end": last_at, "observed_days": len(days),
         "observed_markets": len(markets), "counts": dict(stats), "wait_reasons": dict(waits),

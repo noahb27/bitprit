@@ -214,6 +214,50 @@ class BreakoutTests(unittest.TestCase):
                 row = replace(row, book=snapshot(row.id, yes=yes, no=no).book)
             yield row
 
+    def target_approach_with_spot_history(self, side, *, typical_move=3, scenario=None):
+        if scenario != "cold":
+            for at in range(-260, 10, 5):
+                row = snapshot(at, id=at)
+                price = Decimal(100001 + typical_move * ((at // 15) % 2))
+                spot = replace(row.spot, price=price)
+                if scenario == "stale" and -80 <= at <= -65:
+                    spot = replace(spot, source_at=row.at - 11)
+                yield replace(row, market=None, book=None, fees=None, spot=spot, gap=scenario == "gap" and at == -30)
+        yield from self.target_approach_samples(side)
+
+    def test_typical_move_gate_accepts_equal_moves_and_keeps_the_execution_rules(self):
+        for side in Side:
+            with self.subTest(side=side):
+                samples = list(self.target_approach_with_spot_history(side))
+                runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                   take_profit_move=Decimal(".18"), compare_typical_btc_move=True)
+                current = runs["spot_breakout_target_approach"]["matched_take_profit"]
+                stronger = runs["spot_breakout_target_approach_typical_move"]["matched_take_profit"]
+                self.assertEqual(stronger, current)
+                self.assertEqual(stronger["matched_entry_fills"], 1)
+                self.assertEqual(stronger["net_pnl"], Decimal(".40"))
+
+    def test_typical_move_gate_rejects_a_below_median_move(self):
+        samples = list(self.target_approach_with_spot_history(Side.YES, typical_move=6))
+        runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                           take_profit_move=Decimal(".18"), compare_typical_btc_move=True)
+        current = runs["spot_breakout_target_approach"]
+        stronger = runs["spot_breakout_target_approach_typical_move"]
+        self.assertEqual(current["counts"]["entry_fills"], 1)
+        self.assertEqual(stronger["wait_reasons"]["BTC_MOVE_BELOW_TYPICAL"], 1)
+        self.assertEqual(stronger["matched_take_profit"]["matched_entry_fills"], 0)
+
+    def test_typical_move_gate_distinguishes_missing_or_interrupted_history(self):
+        for scenario in ("cold", "gap", "stale"):
+            with self.subTest(scenario=scenario):
+                samples = list(self.target_approach_with_spot_history(Side.NO, scenario=scenario))
+                runs = replay_many(lambda: iter(samples), {}, Policy(), include_breakout=True,
+                                   take_profit_move=Decimal(".18"), compare_typical_btc_move=True)
+                self.assertEqual(runs["spot_breakout_target_approach"]["counts"]["entry_fills"], 1)
+                stronger = runs["spot_breakout_target_approach_typical_move"]
+                self.assertEqual(stronger["wait_reasons"]["BTC_MOVE_HISTORY_INSUFFICIENT"], 1)
+                self.assertEqual(stronger["matched_take_profit"]["matched_entry_fills"], 0)
+
     def test_target_approach_tags_original_orders_and_replays_both_sides(self):
         for side in Side:
             with self.subTest(side=side):
