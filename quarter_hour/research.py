@@ -12,7 +12,7 @@ from .fit import PHASES, binary_metrics, regression_metrics, train_models, uncha
 from .forecast import STRATEGIES, choose, forecast, resale_distribution, settlement_probability
 from .policy import Policy
 from .registry import check_unused_holdout, evaluation, load_artifact, save_artifact
-from .replay import BreakoutBaseline, replay, stress_cases
+from .replay import BreakoutBaseline, TargetApproachBreakout, replay, stress_cases
 
 HOLDOUT_SETTLEMENT_MARKETS = 16
 HOLDOUT_RESALE_MARKETS = 12
@@ -56,13 +56,20 @@ def advisors(features, artifact, *, stress=False) -> dict:
 
 def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=None,
                 include_breakout=False, take_profit_move=None, compare_120s=False,
-                compare_btc_reversal=False) -> dict:
+                compare_btc_reversal=False, compare_target_approach=False) -> dict:
+    if compare_target_approach and take_profit_move is None:
+        raise ValueError("target approach comparison requires a take-profit move")
+
     def run(source, settings, stress):
         current_features = {}
         metrics = {}
         strategies = advisors(current_features, artifact, stress=stress)
         if include_breakout:
-            strategies["spot_breakout"] = BreakoutBaseline()
+            if compare_target_approach:
+                strategies["spot_breakout"] = TargetApproachBreakout()
+                strategies["spot_breakout_target_approach"] = TargetApproachBreakout(matching_only=True)
+            else:
+                strategies["spot_breakout"] = BreakoutBaseline()
             strategies["cheap_contract_fixed_60s"] = cheap_contract
         for name, advisor in strategies.items():
             if name in STRATEGIES:
@@ -79,7 +86,7 @@ def replay_many(read, results, policy, *, artifact=None, with_stress=False, end=
                 samples = source()
             metrics[name] = replay(samples, results, settings, advisor, end_at=end,
                                    fixed_exit=name == "cheap_contract_fixed_60s",
-                                   take_profit_move=take_profit_move if name == "spot_breakout" else None,
+                                   take_profit_move=take_profit_move if isinstance(advisor, BreakoutBaseline) else None,
                                    compare_120s=compare_120s and name == "spot_breakout",
                                    compare_btc_reversal=compare_btc_reversal and name == "spot_breakout").metrics
         return metrics
